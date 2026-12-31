@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package xray.core.app.observatory.command;
+option csharp_namespace = "Xray.Core.App.Observatory.Command";
+option go_package = "github.com/xtls/xray-core/app/observatory/command";
+option java_package = "com.xray.core.app.observatory.command";
+option java_multiple_files = true;
+
+message HealthPingMeasurementResult {
+  int64 all = 1;
+  int64 fail = 2;
+  int64 deviation = 3;
+  int64 average = 4;
+  int64 max = 5;
+  int64 min = 6;
+}
+
+message OutboundStatus {
+  bool alive = 1;
+  int64 delay = 2;
+  string last_error_reason = 3;
+  string outbound_tag = 4;
+  int64 last_seen_time = 5;
+  int64 last_try_time = 6;
+  HealthPingMeasurementResult health_ping = 7;
+}
+
+message ObservationResult {
+  repeated OutboundStatus status = 1;
+}
+
+message GetOutboundStatusRequest {}
+
+message GetOutboundStatusResponse {
+  ObservationResult status = 1;
+}
+
+service ObservatoryService {
+  rpc GetOutboundStatus(GetOutboundStatusRequest)
+      returns (GetOutboundStatusResponse) {}
+}
+
+message Config {}
