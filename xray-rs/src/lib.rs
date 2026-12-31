@@ -38,5 +38,5 @@ pub mod util;
 pub mod x25519;
 pub mod xhttp;
 
-pub const CUSTOM_VERSION: &str = "Go26.6.27-1";
+pub const CUSTOM_VERSION: &str = "Xray-Rs v26.1";
 pub const UPSTREAM_VERSION: &str = "26.6.27";

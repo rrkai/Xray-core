@@ -5,7 +5,7 @@ use xray_rs::{api, logging, log_info, CUSTOM_VERSION};
 
 fn print_version() {
     println!(
-        "Xray {} (Xray, Penetrates Everything.) Custom (rust xray-rs {} linux/amd64)",
+        "{} (Xray, Penetrates Everything.) Custom (rust xray-rs {} linux/amd64)",
         CUSTOM_VERSION,
         env!("CARGO_PKG_VERSION")
     );
@@ -110,10 +110,10 @@ async fn run_with_config(path: &str, test_only: bool) -> i32 {
         }
     };
 
-    log_info!("Xray {} started.", CUSTOM_VERSION);
+    log_info!("{} started.", CUSTOM_VERSION);
 
     wait_for_signal().await;
-    log_info!("Xray {} shutting down.", CUSTOM_VERSION);
+    log_info!("{} shutting down.", CUSTOM_VERSION);
     if let Some(h) = api_handle {
         h.abort();
     }

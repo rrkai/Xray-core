@@ -23,8 +23,8 @@ var (
 	Version_z byte = 27
 )
 
-// CustomVersion names this patched build as Go<upstream>-<release>.
-const CustomVersion = "Go26.6.27-1"
+// CustomVersion names this custom kernel build as Xray-Go v<yy>.<release>.
+const CustomVersion = "Xray-Go v26.1"
 
 var (
 	build    = "Custom"
@@ -71,8 +71,12 @@ func Version() string {
 
 // VersionStatement returns a list of strings representing the full version info.
 func VersionStatement() []string {
+	versionName := "Xray " + Version()
+	if CustomVersion != "" {
+		versionName = Version()
+	}
 	return []string{
-		serial.Concat("Xray ", Version(), " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
+		serial.Concat(versionName, " (", codename, ") ", build, " (", runtime.Version(), " ", runtime.GOOS, "/", runtime.GOARCH, ")"),
 		intro,
 	}
 }
