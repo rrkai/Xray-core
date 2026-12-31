@@ -1878,12 +1878,12 @@ impl crate::app::PacketWriter for NullUdpWriter {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn udp_connect_opts(
     remote: SocketAddr,
     local_ip: Option<IpAddr>,
     sockopt: Option<&SockoptSettings>,
 ) -> Result<tokio::net::UdpSocket, String> {
+    #[cfg(target_os = "linux")]
     use std::os::fd::FromRawFd;
     let v6 = remote.is_ipv6();
     if let Some(ip) = local_ip {
