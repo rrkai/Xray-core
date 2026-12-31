@@ -6,6 +6,7 @@ use crate::crypto::SsCipherKind;
 use crate::proxy::{
     BoxedStream, HttpClientConfig, OutboundProtocol, OutboundSpec, SocksClientConfig, StreamSpec,
 };
+use crate::relay_buffer::RelayBuffer;
 use crate::net::Address;
 use crate::router::{RouteContext, RouteDecision, Router};
 use crate::sniff::{self, Probe};
@@ -1116,6 +1117,9 @@ fn splice_read_source(stream: &BoxedStream) -> Option<&tokio::net::TcpStream> {
         return Some(tcp);
     }
     let any = stream.as_any();
+    if let Some(vision) = any.downcast_ref::<crate::proto::vision::VisionStream>() {
+        return vision.raw_tcp_stream_read();
+    }
     if let Some(cancelable) = any.downcast_ref::<crate::proxy::CancelableStream>() {
         return splice_read_source(cancelable.inner());
     }
@@ -1128,6 +1132,9 @@ fn splice_write_sink(stream: &BoxedStream) -> Option<&tokio::net::TcpStream> {
         return Some(tcp);
     }
     let any = stream.as_any();
+    if let Some(vision) = any.downcast_ref::<crate::proto::vision::VisionStream>() {
+        return vision.raw_tcp_stream_write();
+    }
     if let Some(cancelable) = any.downcast_ref::<crate::proxy::CancelableStream>() {
         return splice_write_sink(cancelable.inner());
     }
@@ -1153,21 +1160,22 @@ async fn relay_plain(
     use std::task::Poll;
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-    let relay_buf: usize = match policy.buffer_size_kb {
-        Some(kb) if kb > 0 => ((kb as usize) * 1024).clamp(1024, 1024 * 1024),
-        _ => 131072,
-    };
     let conn_idle = policy.conn_idle;
+    let timer_coalesce = std::cmp::min(std::time::Duration::from_secs(1), conn_idle / 4);
     let mut timeout_mode: u8 = 0;
-    let mut timeout_deadline = tokio::time::Instant::now() + conn_idle;
+    let now = tokio::time::Instant::now();
+    let mut timeout_deadline = now + conn_idle;
+    let mut last_timer_reset = now;
     let sleep = tokio::time::sleep_until(timeout_deadline);
     tokio::pin!(sleep);
-    let mut c2s = Vec::new();
+    let mut c2s = RelayBuffer::for_policy(policy.buffer_size_kb);
     let mut c2s_off = 0usize;
     let mut c2s_len = 0usize;
-    let mut s2c = Vec::new();
+    let mut grow_c2s = false;
+    let mut s2c = RelayBuffer::for_policy(policy.buffer_size_kb);
     let mut s2c_off = 0usize;
     let mut s2c_len = 0usize;
+    let mut grow_s2c = false;
     let mut c_eof = false;
     let mut s_eof = false;
     let mut c_shut = false;
@@ -1205,7 +1213,8 @@ async fn relay_plain(
                                 pipe_w,
                                 bytes: 0,
                             });
-                            c2s = Vec::new();
+                            c2s.reset();
+                            grow_c2s = false;
                             progressed = true;
                         }
                         Err(e) => return Poll::Ready(Err(e.to_string())),
@@ -1310,18 +1319,30 @@ async fn relay_plain(
                         }
                     }
                     if flush_ready {
-                        if c2s.len() < relay_buf {
-                            c2s.resize(relay_buf, 0);
+                        if grow_c2s {
+                            c2s.grow();
+                            grow_c2s = false;
                         }
-                        let mut rb = ReadBuf::new(&mut c2s);
-                        match Pin::new(&mut *client).poll_read(cx, &mut rb) {
-                            Poll::Ready(Ok(())) => {
-                                let n = rb.filled().len();
+                        c2s.prepare();
+                        let cap = c2s.len();
+                        let read_res: Poll<std::io::Result<usize>> = {
+                            let mut rb = ReadBuf::new(c2s.as_mut_slice());
+                            match Pin::new(&mut *client).poll_read(cx, &mut rb) {
+                                Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+                                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                                Poll::Pending => Poll::Pending,
+                            }
+                        };
+                        match read_res {
+                            Poll::Ready(Ok(n)) => {
                                 if n == 0 {
                                     c_eof = true;
                                 } else {
                                     c2s_len = n;
                                     c2s_off = 0;
+                                    if n == cap {
+                                        grow_c2s = true;
+                                    }
                                 }
                                 progressed = true;
                             }
@@ -1348,7 +1369,8 @@ async fn relay_plain(
                                 pipe_w,
                                 bytes: 0,
                             });
-                            s2c = Vec::new();
+                            s2c.reset();
+                            grow_s2c = false;
                             progressed = true;
                         }
                         Err(e) => return Poll::Ready(Err(e.to_string())),
@@ -1453,18 +1475,30 @@ async fn relay_plain(
                         }
                     }
                     if flush_ready {
-                        if s2c.len() < relay_buf {
-                            s2c.resize(relay_buf, 0);
+                        if grow_s2c {
+                            s2c.grow();
+                            grow_s2c = false;
                         }
-                        let mut rb = ReadBuf::new(&mut s2c);
-                        match Pin::new(&mut *server).poll_read(cx, &mut rb) {
-                            Poll::Ready(Ok(())) => {
-                                let n = rb.filled().len();
+                        s2c.prepare();
+                        let cap = s2c.len();
+                        let read_res: Poll<std::io::Result<usize>> = {
+                            let mut rb = ReadBuf::new(s2c.as_mut_slice());
+                            match Pin::new(&mut *server).poll_read(cx, &mut rb) {
+                                Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+                                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                                Poll::Pending => Poll::Pending,
+                            }
+                        };
+                        match read_res {
+                            Poll::Ready(Ok(n)) => {
                                 if n == 0 {
                                     s_eof = true;
                                 } else {
                                     s2c_len = n;
                                     s2c_off = 0;
+                                    if n == cap {
+                                        grow_s2c = true;
+                                    }
                                 }
                                 progressed = true;
                             }
@@ -1516,16 +1550,24 @@ async fn relay_plain(
                 0u8
             };
             if progressed {
-                timeout_mode = mode;
-                let dur = match mode {
-                    0 => policy.conn_idle,
-                    1 => policy.uplink_only,
-                    2 => policy.downlink_only,
-                    _ => policy.conn_idle,
-                };
-                timeout_deadline = tokio::time::Instant::now() + dur;
-                sleep.as_mut().reset(timeout_deadline);
+                let now = tokio::time::Instant::now();
+                let reset_timer = mode != timeout_mode
+                    || mode != 0
+                    || now.duration_since(last_timer_reset) >= timer_coalesce;
+                if reset_timer {
+                    timeout_mode = mode;
+                    let dur = match mode {
+                        0 => policy.conn_idle,
+                        1 => policy.uplink_only,
+                        2 => policy.downlink_only,
+                        _ => policy.conn_idle,
+                    };
+                    timeout_deadline = now + dur;
+                    sleep.as_mut().reset(timeout_deadline);
+                    last_timer_reset = now;
+                }
             } else if mode != timeout_mode {
+                let now = tokio::time::Instant::now();
                 timeout_mode = mode;
                 let dur = match mode {
                     0 => policy.conn_idle,
@@ -1533,8 +1575,9 @@ async fn relay_plain(
                     2 => policy.downlink_only,
                     _ => policy.conn_idle,
                 };
-                timeout_deadline = tokio::time::Instant::now() + dur;
+                timeout_deadline = now + dur;
                 sleep.as_mut().reset(timeout_deadline);
+                last_timer_reset = now;
             }
             if !progressed {
                 if sleep.as_mut().poll(cx).is_ready() {

@@ -27,6 +27,7 @@ pub mod pq_kx;
 pub mod proto_json;
 pub mod proxy;
 pub mod reality;
+pub mod relay_buffer;
 pub mod reverse;
 pub mod router;
 pub mod sniff;
@@ -38,5 +39,5 @@ pub mod util;
 pub mod x25519;
 pub mod xhttp;
 
-pub const CUSTOM_VERSION: &str = "Xray-Rs v26.99";
+pub const CUSTOM_VERSION: &str = "Xray-Rs v27.1";
 pub const UPSTREAM_VERSION: &str = "26.6.27";
