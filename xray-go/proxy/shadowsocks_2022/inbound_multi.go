@@ -18,6 +18,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
@@ -63,6 +64,10 @@ func NewMultiServer(ctx context.Context, config *MultiUserServerConfig) (*MultiU
 		}
 		memUsers = append(memUsers, u)
 	}
+	for _, u := range memUsers {
+		a := u.Account.(*MemoryAccount)
+		a.Ctx, a.Cancel = context.WithCancel(context.Background())
+	}
 
 	inbound := &MultiUserInbound{
 		networks: networks,
@@ -104,6 +109,9 @@ func (i *MultiUserInbound) AddUser(ctx context.Context, u *protocol.MemoryUser) 
 		}
 	}
 	i.users = append(i.users, u)
+	if a, ok := u.Account.(*MemoryAccount); ok {
+		a.Ctx, a.Cancel = context.WithCancel(context.Background())
+	}
 
 	// sync to multi service
 	// Considering implements shadowsocks2022 in xray-core may have better performance.
@@ -138,9 +146,13 @@ func (i *MultiUserInbound) RemoveUser(ctx context.Context, email string) error {
 
 	ulen := len(i.users)
 
+	removed := i.users[idx]
 	i.users[idx] = i.users[ulen-1]
 	i.users[ulen-1] = nil
 	i.users = i.users[:ulen-1]
+	if a, ok := removed.Account.(*MemoryAccount); ok && a.Cancel != nil {
+		a.Cancel()
+	}
 
 	// sync to multi service
 	// Considering implements shadowsocks2022 in xray-core may have better performance.
@@ -231,6 +243,11 @@ func (i *MultiUserInbound) NewConnection(ctx context.Context, conn net.Conn, met
 	userInt, _ := A.UserFromContext[int](ctx)
 	user := i.users[userInt]
 	inbound.User = user
+	if a, ok := user.Account.(*MemoryAccount); ok && a.Ctx != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = c.ContextWithParents(ctx, a.Ctx)
+		defer cancel()
+	}
 	ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
 		From:   metadata.Source,
 		To:     metadata.Destination,
@@ -255,6 +272,11 @@ func (i *MultiUserInbound) NewPacketConnection(ctx context.Context, conn N.Packe
 	userInt, _ := A.UserFromContext[int](ctx)
 	user := i.users[userInt]
 	inbound.User = user
+	if a, ok := user.Account.(*MemoryAccount); ok && a.Ctx != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = c.ContextWithParents(ctx, a.Ctx)
+		defer cancel()
+	}
 	ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
 		From:   metadata.Source,
 		To:     metadata.Destination,

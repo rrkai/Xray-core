@@ -6,6 +6,7 @@ import (
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
@@ -132,6 +133,17 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 
 	inbound := session.InboundFromContext(ctx)
 	var dest *net.Destination
+	var userCancel context.CancelFunc
+	defer func() {
+		if userCancel != nil {
+			userCancel()
+		}
+	}()
+	if inbound.User != nil {
+		if acc, ok := inbound.User.Account.(*MemoryAccount); ok && acc.Ctx != nil {
+			ctx, userCancel = c.ContextWithParents(ctx, acc.Ctx)
+		}
+	}
 	reader := buf.NewPacketReader(conn)
 	for {
 		mpayload, err := reader.ReadMultiBuffer()
@@ -152,6 +164,11 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 				request, data, err = DecodeUDPPacket(s.validator, payload)
 				if err == nil {
 					inbound.User = request.User
+					if userCancel == nil {
+						if acc, ok := request.User.Account.(*MemoryAccount); ok && acc.Ctx != nil {
+							ctx, userCancel = c.ContextWithParents(ctx, acc.Ctx)
+						}
+					}
 				}
 			}
 
@@ -221,6 +238,10 @@ func (s *Server) handleConnection(ctx context.Context, conn stat.Connection, dis
 		panic("no inbound metadata")
 	}
 	inbound.User = request.User
+
+	var userCancel context.CancelFunc
+	ctx, userCancel = c.ContextWithParents(ctx, request.User.Account.(*MemoryAccount).Ctx)
+	defer userCancel()
 
 	dest := request.Destination()
 	ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{

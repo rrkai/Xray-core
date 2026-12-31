@@ -1,6 +1,7 @@
 package trojan
 
 import (
+	"context"
 	"strings"
 	"sync"
 
@@ -17,6 +18,8 @@ type Validator struct {
 
 // Add a trojan user, Email must be empty or unique.
 func (v *Validator) Add(u *protocol.MemoryUser) error {
+	a := u.Account.(*MemoryAccount)
+	a.Ctx, a.Cancel = context.WithCancel(context.Background())
 	if u.Email != "" {
 		_, loaded := v.email.LoadOrStore(strings.ToLower(u.Email), u)
 		if loaded {
@@ -38,7 +41,9 @@ func (v *Validator) Del(e string) error {
 		return errors.New("User ", e, " not found.")
 	}
 	v.email.Delete(le)
-	v.users.Delete(hexString(u.(*protocol.MemoryUser).Account.(*MemoryAccount).Key))
+	a := u.(*protocol.MemoryUser).Account.(*MemoryAccount)
+	v.users.Delete(hexString(a.Key))
+	a.Cancel()
 	return nil
 }
 

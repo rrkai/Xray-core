@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/xray-core/common/crypto"
 	"golang.org/x/net/http2"
 
@@ -216,10 +215,7 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
 						if err != nil {
 							return nil, err
 						}
-						conn = utls.UClient(conn, &utls.Config{ServerName: u.Hostname()}, utls.HelloChrome_Auto)
-						if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
-							return nil, err
-						}
+						return ChromeClient(ctx, conn, &tls.Config{ServerName: u.Hostname()})
 					}
 					return conn, nil
 				},

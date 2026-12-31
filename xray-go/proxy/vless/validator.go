@@ -1,6 +1,7 @@
 package vless
 
 import (
+	"context"
 	"strings"
 	"sync"
 
@@ -33,6 +34,8 @@ type MemoryValidator struct {
 
 // Add a VLESS user, Email must be empty or unique.
 func (v *MemoryValidator) Add(u *protocol.MemoryUser) error {
+	a := u.Account.(*MemoryAccount)
+	a.Ctx, a.Cancel = context.WithCancel(context.Background())
 	if u.Email != "" {
 		_, loaded := v.email.LoadOrStore(strings.ToLower(u.Email), u)
 		if loaded {
@@ -54,7 +57,9 @@ func (v *MemoryValidator) Del(e string) error {
 		return errors.New("User ", e, " not found.")
 	}
 	v.email.Delete(le)
-	v.users.Delete(ProcessUUID(u.(*protocol.MemoryUser).Account.(*MemoryAccount).ID.UUID()))
+	a := u.(*protocol.MemoryUser).Account.(*MemoryAccount)
+	v.users.Delete(ProcessUUID(a.ID.UUID()))
+	a.Cancel()
 	return nil
 }
 

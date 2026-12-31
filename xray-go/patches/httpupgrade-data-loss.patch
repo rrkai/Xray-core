@@ -1,0 +1,110 @@
+diff --git a/transport/internet/httpupgrade/connection.go b/transport/internet/httpupgrade/connection.go
+index 1bc4d75..c7a1305 100644
+--- a/transport/internet/httpupgrade/connection.go
++++ b/transport/internet/httpupgrade/connection.go
+@@ -1,17 +1,35 @@
+ package httpupgrade
+ 
+-import "net"
++import (
++	"net"
++
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
+ 
+ type connection struct {
+ 	net.Conn
+ 	remoteAddr net.Addr
++	remainData []byte
+ }
+ 
+-func newConnection(conn net.Conn, remoteAddr net.Addr) *connection {
+-	return &connection{
++func newConnection(conn net.Conn, remoteAddr net.Addr, remainData []byte) stat.Connection {
++	return stat.Connection(&connection{
+ 		Conn:       conn,
+ 		remoteAddr: remoteAddr,
++		remainData: remainData,
++	})
++}
++
++func (c *connection) Read(p []byte) (int, error) {
++	if len(c.remainData) > 0 {
++		n := copy(p, c.remainData)
++		c.remainData = c.remainData[n:]
++		if len(c.remainData) == 0 {
++			c.remainData = nil
++		}
++		return n, nil
+ 	}
++	return c.Conn.Read(p)
+ }
+ 
+ func (c *connection) RemoteAddr() net.Addr {
+diff --git a/transport/internet/httpupgrade/dialer.go b/transport/internet/httpupgrade/dialer.go
+index 571797f..3930a71 100644
+--- a/transport/internet/httpupgrade/dialer.go
++++ b/transport/internet/httpupgrade/dialer.go
+@@ -18,16 +18,15 @@ import (
+ 
+ type ConnRF struct {
+ 	net.Conn
+-	Req   *http.Request
+-	First bool
++	Req        *http.Request
++	First      bool
++	remainData []byte
+ }
+ 
+ func (c *ConnRF) Read(b []byte) (int, error) {
+ 	if c.First {
+ 		c.First = false
+-		// create reader capped to size of `b`, so it can be fully drained into
+-		// `b` later with a single Read call
+-		reader := bufio.NewReaderSize(c.Conn, len(b))
++		reader := bufio.NewReader(c.Conn)
+ 		resp, err := http.ReadResponse(reader, c.Req) // nolint:bodyclose
+ 		if err != nil {
+ 			return 0, err
+@@ -37,8 +36,21 @@ func (c *ConnRF) Read(b []byte) (int, error) {
+ 			strings.ToLower(resp.Header.Get("Connection")) != "upgrade" {
+ 			return 0, errors.New("unrecognized reply")
+ 		}
+-		// drain remaining bufreader
+-		return reader.Read(b[:reader.Buffered()])
++		if remainLength := reader.Buffered(); remainLength > 0 {
++			c.remainData = make([]byte, remainLength)
++			reader.Read(c.remainData)
++		}
++	}
++	if len(c.remainData) > 0 {
++		n := copy(b, c.remainData)
++		c.remainData = c.remainData[n:]
++		if len(c.remainData) == 0 {
++			c.remainData = nil
++		}
++		return n, nil
++	}
++	if len(b) == 0 {
++		return 0, nil
+ 	}
+ 	return c.Conn.Read(b)
+ }
+diff --git a/transport/internet/httpupgrade/hub.go b/transport/internet/httpupgrade/hub.go
+index cb9a79d..58ea624 100644
+--- a/transport/internet/httpupgrade/hub.go
++++ b/transport/internet/httpupgrade/hub.go
+@@ -87,7 +87,12 @@ func (s *server) upgrade(conn net.Conn) (stat.Connection, error) {
+ 	}
+ 	remoteAddr = http_proto.ApplyTrustedXForwardedFor(req.Header, trustedXFF, remoteAddr)
+ 
+-	return stat.Connection(newConnection(conn, remoteAddr)), nil
++	var remainData []byte
++	if remainLength := connReader.Buffered(); remainLength > 0 {
++		remainData = make([]byte, remainLength)
++		connReader.Read(remainData)
++	}
++	return newConnection(conn, remoteAddr, remainData), nil
+ }
+ 
+ func (s *server) keepAccepting() {

@@ -1,0 +1,13 @@
+diff --git a/infra/conf/socks.go b/infra/conf/socks.go
+index 828584f..117a470 100644
+--- a/infra/conf/socks.go
++++ b/infra/conf/socks.go
+@@ -60,7 +60,7 @@ func (v *SocksServerConfig) Build() (proto.Message, error) {
+ 	}
+ 
+ 	config.UdpEnabled = v.UDP
+-	if v.Host != nil {
++	if v.Host != nil && v.Host.Family().IsIP() {
+ 		config.Address = v.Host.Build()
+ 	}
+ 

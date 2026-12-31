@@ -9,6 +9,7 @@ import (
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
@@ -272,6 +273,10 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	inbound.Name = "vmess"
 	inbound.CanSpliceCopy = 3
 	inbound.User = request.User
+
+	var userCancel context.CancelFunc
+	ctx, userCancel = c.ContextWithParents(ctx, request.User.Account.(*vmess.MemoryAccount).Ctx)
+	defer userCancel()
 
 	sessionPolicy = h.policyManager.ForLevel(request.User.Level)
 

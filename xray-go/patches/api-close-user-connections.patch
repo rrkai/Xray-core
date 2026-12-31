@@ -1,0 +1,618 @@
+diff --git a/common/ctx/context.go b/common/ctx/context.go
+index 25144f5..6936598 100644
+--- a/common/ctx/context.go
++++ b/common/ctx/context.go
+@@ -23,3 +23,18 @@ func IDFromContext(ctx context.Context) ID {
+ 	}
+ 	return 0
+ }
++
++// ContextWithParents returns a new context derived from the father
++// but also cancels when the mother is done.
++func ContextWithParents(father, mother context.Context) (context.Context, context.CancelFunc) {
++	child, cancel := context.WithCancel(father)
++	if mother == nil {
++		return child, cancel
++	}
++	stop := context.AfterFunc(mother, cancel)
++	newCancel := func() {
++		stop()
++		cancel()
++	}
++	return child, newCancel
++}
+diff --git a/app/proxyman/inbound/worker.go b/app/proxyman/inbound/worker.go
+index b91c9ec..54298e6 100644
+--- a/app/proxyman/inbound/worker.go
++++ b/app/proxyman/inbound/worker.go
+@@ -48,7 +48,8 @@ type tcpWorker struct {
+ 
+ 	hub internet.Listener
+ 
+-	ctx context.Context
++	ctx    context.Context
++	cancel context.CancelFunc
+ }
+ 
+ func getTProxyType(s *internet.MemoryStreamConfig) internet.SocketConfig_TProxyMode {
+@@ -132,6 +133,11 @@ func (w *tcpWorker) Proxy() proxy.Inbound {
+ }
+ 
+ func (w *tcpWorker) Start() error {
++	if w.ctx == nil {
++		w.ctx = context.Background()
++	}
++	w.ctx, w.cancel = context.WithCancel(w.ctx)
++
+ 	ctx := context.Background()
+ 
+ 	if v, ok := w.proxy.(*hysteria_proxy.Server); ok {
+@@ -149,6 +155,9 @@ func (w *tcpWorker) Start() error {
+ }
+ 
+ func (w *tcpWorker) Close() error {
++	if w.cancel != nil {
++		w.cancel()
++	}
+ 	var errs []interface{}
+ 	if w.hub != nil {
+ 		if err := common.Close(w.hub); err != nil {
+@@ -273,8 +282,9 @@ type udpWorker struct {
+ 	checker    *task.Periodic
+ 	activeConn map[connID]*udpConn
+ 
+-	ctx  context.Context
+-	cone bool
++	ctx    context.Context
++	cancel context.CancelFunc
++	cone   bool
+ }
+ 
+ func (w *udpWorker) getConnection(id connID) (*udpConn, bool) {
+@@ -411,6 +421,11 @@ func (w *udpWorker) clean() error {
+ }
+ 
+ func (w *udpWorker) Start() error {
++	if w.ctx == nil {
++		w.ctx = context.Background()
++	}
++	w.ctx, w.cancel = context.WithCancel(w.ctx)
++
+ 	w.activeConn = make(map[connID]*udpConn, 16)
+ 	ctx := context.Background()
+ 	h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(256))
+@@ -434,6 +449,10 @@ func (w *udpWorker) Close() error {
+ 	w.Lock()
+ 	defer w.Unlock()
+ 
++	if w.cancel != nil {
++		w.cancel()
++	}
++
+ 	var errs []interface{}
+ 
+ 	if w.hub != nil {
+@@ -478,7 +497,8 @@ type dsWorker struct {
+ 
+ 	hub internet.Listener
+ 
+-	ctx context.Context
++	ctx    context.Context
++	cancel context.CancelFunc
+ }
+ 
+ func (w *dsWorker) callback(conn stat.Connection) {
+@@ -523,6 +543,11 @@ func (w *dsWorker) Port() net.Port {
+ }
+ 
+ func (w *dsWorker) Start() error {
++	if w.ctx == nil {
++		w.ctx = context.Background()
++	}
++	w.ctx, w.cancel = context.WithCancel(w.ctx)
++
+ 	ctx := context.Background()
+ 	hub, err := internet.ListenUnix(ctx, w.address, w.stream, func(conn stat.Connection) {
+ 		go w.callback(conn)
+@@ -535,6 +560,9 @@ func (w *dsWorker) Start() error {
+ }
+ 
+ func (w *dsWorker) Close() error {
++	if w.cancel != nil {
++		w.cancel()
++	}
+ 	var errs []interface{}
+ 	if w.hub != nil {
+ 		if err := common.Close(w.hub); err != nil {
+diff --git a/proxy/vless/account.go b/proxy/vless/account.go
+index 2f61714..63d468e 100644
+--- a/proxy/vless/account.go
++++ b/proxy/vless/account.go
+@@ -1,6 +1,8 @@
+ package vless
+ 
+ import (
++	"context"
++
+ 	"google.golang.org/protobuf/proto"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -43,6 +45,9 @@ type MemoryAccount struct {
+ 
+ 	Testpre  uint32
+ 	Testseed []uint32
++
++	Ctx    context.Context
++	Cancel context.CancelFunc
+ }
+ 
+ // Equals implements protocol.Account.Equals().
+diff --git a/proxy/vless/validator.go b/proxy/vless/validator.go
+index fc5dc95..07c9df0 100644
+--- a/proxy/vless/validator.go
++++ b/proxy/vless/validator.go
+@@ -1,6 +1,7 @@
+ package vless
+ 
+ import (
++	"context"
+ 	"strings"
+ 	"sync"
+ 
+@@ -33,6 +34,8 @@ type MemoryValidator struct {
+ 
+ // Add a VLESS user, Email must be empty or unique.
+ func (v *MemoryValidator) Add(u *protocol.MemoryUser) error {
++	a := u.Account.(*MemoryAccount)
++	a.Ctx, a.Cancel = context.WithCancel(context.Background())
+ 	if u.Email != "" {
+ 		_, loaded := v.email.LoadOrStore(strings.ToLower(u.Email), u)
+ 		if loaded {
+@@ -54,7 +57,9 @@ func (v *MemoryValidator) Del(e string) error {
+ 		return errors.New("User ", e, " not found.")
+ 	}
+ 	v.email.Delete(le)
+-	v.users.Delete(ProcessUUID(u.(*protocol.MemoryUser).Account.(*MemoryAccount).ID.UUID()))
++	a := u.(*protocol.MemoryUser).Account.(*MemoryAccount)
++	v.users.Delete(ProcessUUID(a.ID.UUID()))
++	a.Cancel()
+ 	return nil
+ }
+ 
+diff --git a/proxy/vless/inbound/inbound.go b/proxy/vless/inbound/inbound.go
+index 2d10a00..5c850cf 100644
+--- a/proxy/vless/inbound/inbound.go
++++ b/proxy/vless/inbound/inbound.go
+@@ -16,6 +16,7 @@ import (
+ 	"github.com/xtls/xray-core/app/reverse"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
++	c "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/mux"
+@@ -539,6 +540,10 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 
+ 	account := request.User.Account.(*vless.MemoryAccount)
+ 
++	var userCancel context.CancelFunc
++	ctx, userCancel = c.ContextWithParents(ctx, account.Ctx)
++	defer userCancel()
++
+ 	if account.Reverse != nil && request.Command != protocol.RequestCommandRvs {
+ 		return errors.New("for safety reasons, user " + account.ID.String() + " is not allowed to use forward proxy")
+ 	}
+diff --git a/proxy/vmess/account.go b/proxy/vmess/account.go
+index a7a1b78..592c47e 100644
+--- a/proxy/vmess/account.go
++++ b/proxy/vmess/account.go
+@@ -1,6 +1,7 @@
+ package vmess
+ 
+ import (
++	"context"
+ 	"strings"
+ 
+ 	"google.golang.org/protobuf/proto"
+@@ -19,6 +20,9 @@ type MemoryAccount struct {
+ 
+ 	AuthenticatedLengthExperiment bool
+ 	NoTerminationSignal           bool
++
++	Ctx    context.Context
++	Cancel context.CancelFunc
+ }
+ 
+ // Equals implements protocol.Account.
+diff --git a/proxy/vmess/validator.go b/proxy/vmess/validator.go
+index bfffadc..8129dd3 100644
+--- a/proxy/vmess/validator.go
++++ b/proxy/vmess/validator.go
+@@ -1,6 +1,7 @@
+ package vmess
+ 
+ import (
++	"context"
+ 	"crypto/hmac"
+ 	"crypto/sha256"
+ 	"hash/crc64"
+@@ -43,6 +44,7 @@ func (v *TimedUserValidator) Add(u *protocol.MemoryUser) error {
+ 	if !ok {
+ 		return errors.New("account type is incorrect")
+ 	}
++	account.Ctx, account.Cancel = context.WithCancel(context.Background())
+ 	if !v.behaviorFused {
+ 		hashkdf := hmac.New(sha256.New, []byte("VMESSBSKDF"))
+ 		hashkdf.Write(account.ID.Bytes())
+@@ -93,9 +95,11 @@ func (v *TimedUserValidator) Remove(email string) bool {
+ 	for i, u := range v.users {
+ 		if strings.EqualFold(u.Email, email) {
+ 			idx = i
++			a := u.Account.(*MemoryAccount)
+ 			var cmdkeyfl [16]byte
+-			copy(cmdkeyfl[:], u.Account.(*MemoryAccount).ID.CmdKey())
++			copy(cmdkeyfl[:], a.ID.CmdKey())
+ 			v.aeadDecoderHolder.RemoveUser(cmdkeyfl)
++			a.Cancel()
+ 			break
+ 		}
+ 	}
+diff --git a/proxy/vmess/inbound/inbound.go b/proxy/vmess/inbound/inbound.go
+index e084a88..e5d5299 100644
+--- a/proxy/vmess/inbound/inbound.go
++++ b/proxy/vmess/inbound/inbound.go
+@@ -9,6 +9,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
++	c "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -273,6 +274,10 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
+ 	inbound.CanSpliceCopy = 3
+ 	inbound.User = request.User
+ 
++	var userCancel context.CancelFunc
++	ctx, userCancel = c.ContextWithParents(ctx, request.User.Account.(*vmess.MemoryAccount).Ctx)
++	defer userCancel()
++
+ 	sessionPolicy = h.policyManager.ForLevel(request.User.Level)
+ 
+ 	ctx, cancel := context.WithCancel(ctx)
+diff --git a/proxy/vmess/encoding/encoding_test.go b/proxy/vmess/encoding/encoding_test.go
+index ddae29e..814e14c 100644
+--- a/proxy/vmess/encoding/encoding_test.go
++++ b/proxy/vmess/encoding/encoding_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"testing"
+ 
+ 	"github.com/google/go-cmp/cmp"
++	"github.com/google/go-cmp/cmp/cmpopts"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -58,7 +59,7 @@ func TestRequestSerialization(t *testing.T) {
+ 	actualRequest, err := server.DecodeRequestHeader(buffer, false)
+ 	common.Must(err)
+ 
+-	if r := cmp.Diff(actualRequest, expectedRequest, cmp.AllowUnexported(protocol.ID{})); r != "" {
++	if r := cmp.Diff(actualRequest, expectedRequest, cmp.AllowUnexported(protocol.ID{}), cmpopts.IgnoreFields(vmess.MemoryAccount{}, "Ctx", "Cancel")); r != "" {
+ 		t.Error(r)
+ 	}
+ 
+@@ -147,7 +148,7 @@ func TestMuxRequest(t *testing.T) {
+ 	actualRequest, err := server.DecodeRequestHeader(buffer, false)
+ 	common.Must(err)
+ 
+-	if r := cmp.Diff(actualRequest, expectedRequest, cmp.AllowUnexported(protocol.ID{})); r != "" {
++	if r := cmp.Diff(actualRequest, expectedRequest, cmp.AllowUnexported(protocol.ID{}), cmpopts.IgnoreFields(vmess.MemoryAccount{}, "Ctx", "Cancel")); r != "" {
+ 		t.Error(r)
+ 	}
+ }
+diff --git a/proxy/vless/encoding/encoding_test.go b/proxy/vless/encoding/encoding_test.go
+index 48a6479..cb798e2 100644
+--- a/proxy/vless/encoding/encoding_test.go
++++ b/proxy/vless/encoding/encoding_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"testing"
+ 
+ 	"github.com/google/go-cmp/cmp"
++	"github.com/google/go-cmp/cmp/cmpopts"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -48,7 +49,7 @@ func TestRequestSerialization(t *testing.T) {
+ 	_, actualRequest, actualAddons, _, err := DecodeRequestHeader(false, nil, &buffer, Validator)
+ 	common.Must(err)
+ 
+-	if r := cmp.Diff(actualRequest, expectedRequest, cmp.AllowUnexported(protocol.ID{})); r != "" {
++	if r := cmp.Diff(actualRequest, expectedRequest, cmp.AllowUnexported(protocol.ID{}), cmpopts.IgnoreFields(vless.MemoryAccount{}, "Ctx", "Cancel")); r != "" {
+ 		t.Error(r)
+ 	}
+ 
+@@ -120,7 +121,7 @@ func TestMuxRequest(t *testing.T) {
+ 	_, actualRequest, actualAddons, _, err := DecodeRequestHeader(false, nil, &buffer, Validator)
+ 	common.Must(err)
+ 
+-	if r := cmp.Diff(actualRequest, expectedRequest, cmp.AllowUnexported(protocol.ID{})); r != "" {
++	if r := cmp.Diff(actualRequest, expectedRequest, cmp.AllowUnexported(protocol.ID{}), cmpopts.IgnoreFields(vless.MemoryAccount{}, "Ctx", "Cancel")); r != "" {
+ 		t.Error(r)
+ 	}
+ 
+diff --git a/proxy/trojan/config.go b/proxy/trojan/config.go
+index 00d94bc..2b5d6f1 100644
+--- a/proxy/trojan/config.go
++++ b/proxy/trojan/config.go
+@@ -1,6 +1,7 @@
+ package trojan
+ 
+ import (
++	"context"
+ 	"crypto/sha256"
+ 	"encoding/hex"
+ 	"fmt"
+@@ -15,6 +16,9 @@ import (
+ type MemoryAccount struct {
+ 	Password string
+ 	Key      []byte
++
++	Ctx    context.Context
++	Cancel context.CancelFunc
+ }
+ 
+ // AsAccount implements protocol.AsAccount.
+diff --git a/proxy/trojan/validator.go b/proxy/trojan/validator.go
+index 026649f..1191006 100644
+--- a/proxy/trojan/validator.go
++++ b/proxy/trojan/validator.go
+@@ -1,6 +1,7 @@
+ package trojan
+ 
+ import (
++	"context"
+ 	"strings"
+ 	"sync"
+ 
+@@ -17,6 +18,8 @@ type Validator struct {
+ 
+ // Add a trojan user, Email must be empty or unique.
+ func (v *Validator) Add(u *protocol.MemoryUser) error {
++	a := u.Account.(*MemoryAccount)
++	a.Ctx, a.Cancel = context.WithCancel(context.Background())
+ 	if u.Email != "" {
+ 		_, loaded := v.email.LoadOrStore(strings.ToLower(u.Email), u)
+ 		if loaded {
+@@ -38,7 +41,9 @@ func (v *Validator) Del(e string) error {
+ 		return errors.New("User ", e, " not found.")
+ 	}
+ 	v.email.Delete(le)
+-	v.users.Delete(hexString(u.(*protocol.MemoryUser).Account.(*MemoryAccount).Key))
++	a := u.(*protocol.MemoryUser).Account.(*MemoryAccount)
++	v.users.Delete(hexString(a.Key))
++	a.Cancel()
+ 	return nil
+ }
+ 
+diff --git a/proxy/trojan/server.go b/proxy/trojan/server.go
+index d5979e5..3f6f1da 100644
+--- a/proxy/trojan/server.go
++++ b/proxy/trojan/server.go
+@@ -9,6 +9,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
++	c "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -228,6 +229,10 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
+ 	inbound.User = user
+ 	sessionPolicy = s.policyManager.ForLevel(user.Level)
+ 
++	var userCancel context.CancelFunc
++	ctx, userCancel = c.ContextWithParents(ctx, user.Account.(*MemoryAccount).Ctx)
++	defer userCancel()
++
+ 	if destination.Network == net.Network_UDP { // handle udp request
+ 		return s.handleUDPPayload(ctx, sessionPolicy, &PacketReader{Reader: clientReader}, &PacketWriter{Writer: conn}, dispatcher)
+ 	}
+diff --git a/proxy/shadowsocks/config.go b/proxy/shadowsocks/config.go
+index 2dc6b4d..72eed3f 100644
+--- a/proxy/shadowsocks/config.go
++++ b/proxy/shadowsocks/config.go
+@@ -2,6 +2,7 @@ package shadowsocks
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"crypto/cipher"
+ 	"crypto/md5"
+ 	"crypto/sha1"
+@@ -24,6 +25,9 @@ type MemoryAccount struct {
+ 	CipherType CipherType
+ 	Key        []byte
+ 	Password   string
++
++	Ctx    context.Context
++	Cancel context.CancelFunc
+ }
+ 
+ var ErrIVNotUnique = errors.New("IV is not unique")
+diff --git a/proxy/shadowsocks/validator.go b/proxy/shadowsocks/validator.go
+index 2c48334..407ad93 100644
+--- a/proxy/shadowsocks/validator.go
++++ b/proxy/shadowsocks/validator.go
+@@ -1,6 +1,7 @@
+ package shadowsocks
+ 
+ import (
++	"context"
+ 	"crypto/cipher"
+ 	"crypto/hmac"
+ 	"crypto/sha256"
+@@ -33,6 +34,9 @@ func (v *Validator) Add(u *protocol.MemoryUser) error {
+ 	if !account.Cipher.IsAEAD() && len(v.users) > 0 {
+ 		return errors.New("The cipher is not support Single-port Multi-user")
+ 	}
++	if account.Ctx == nil {
++		account.Ctx, account.Cancel = context.WithCancel(context.Background())
++	}
+ 	v.users = append(v.users, u)
+ 
+ 	if !v.behaviorFused {
+@@ -58,6 +62,7 @@ func (v *Validator) Del(email string) error {
+ 	for i, u := range v.users {
+ 		if strings.EqualFold(u.Email, email) {
+ 			idx = i
++			u.Account.(*MemoryAccount).Cancel()
+ 			break
+ 		}
+ 	}
+diff --git a/proxy/shadowsocks/server.go b/proxy/shadowsocks/server.go
+index 360ea38..2ee5ec9 100644
+--- a/proxy/shadowsocks/server.go
++++ b/proxy/shadowsocks/server.go
+@@ -6,6 +6,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
++	c "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -132,6 +133,17 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
+ 
+ 	inbound := session.InboundFromContext(ctx)
+ 	var dest *net.Destination
++	var userCancel context.CancelFunc
++	defer func() {
++		if userCancel != nil {
++			userCancel()
++		}
++	}()
++	if inbound.User != nil {
++		if acc, ok := inbound.User.Account.(*MemoryAccount); ok && acc.Ctx != nil {
++			ctx, userCancel = c.ContextWithParents(ctx, acc.Ctx)
++		}
++	}
+ 	reader := buf.NewPacketReader(conn)
+ 	for {
+ 		mpayload, err := reader.ReadMultiBuffer()
+@@ -152,6 +164,11 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
+ 				request, data, err = DecodeUDPPacket(s.validator, payload)
+ 				if err == nil {
+ 					inbound.User = request.User
++					if userCancel == nil {
++						if acc, ok := request.User.Account.(*MemoryAccount); ok && acc.Ctx != nil {
++							ctx, userCancel = c.ContextWithParents(ctx, acc.Ctx)
++						}
++					}
+ 				}
+ 			}
+ 
+@@ -222,6 +239,10 @@ func (s *Server) handleConnection(ctx context.Context, conn stat.Connection, dis
+ 	}
+ 	inbound.User = request.User
+ 
++	var userCancel context.CancelFunc
++	ctx, userCancel = c.ContextWithParents(ctx, request.User.Account.(*MemoryAccount).Ctx)
++	defer userCancel()
++
+ 	dest := request.Destination()
+ 	ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
+ 		From:   conn.RemoteAddr(),
+diff --git a/proxy/shadowsocks_2022/config.go b/proxy/shadowsocks_2022/config.go
+index 9ddd2cf..a1d87ab 100644
+--- a/proxy/shadowsocks_2022/config.go
++++ b/proxy/shadowsocks_2022/config.go
+@@ -1,6 +1,8 @@
+ package shadowsocks_2022
+ 
+ import (
++	"context"
++
+ 	"google.golang.org/protobuf/proto"
+ 
+ 	"github.com/xtls/xray-core/common/protocol"
+@@ -9,6 +11,9 @@ import (
+ // MemoryAccount is an account type converted from Account.
+ type MemoryAccount struct {
+ 	Key string
++
++	Ctx    context.Context
++	Cancel context.CancelFunc
+ }
+ 
+ // AsAccount implements protocol.AsAccount.
+diff --git a/proxy/shadowsocks_2022/inbound_multi.go b/proxy/shadowsocks_2022/inbound_multi.go
+index d6d68c0..9b3a132 100644
+--- a/proxy/shadowsocks_2022/inbound_multi.go
++++ b/proxy/shadowsocks_2022/inbound_multi.go
+@@ -18,6 +18,7 @@ import (
+ 	N "github.com/sagernet/sing/common/network"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
++	c "github.com/xtls/xray-core/common/ctx"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -63,6 +64,10 @@ func NewMultiServer(ctx context.Context, config *MultiUserServerConfig) (*MultiU
+ 		}
+ 		memUsers = append(memUsers, u)
+ 	}
++	for _, u := range memUsers {
++		a := u.Account.(*MemoryAccount)
++		a.Ctx, a.Cancel = context.WithCancel(context.Background())
++	}
+ 
+ 	inbound := &MultiUserInbound{
+ 		networks: networks,
+@@ -104,6 +109,9 @@ func (i *MultiUserInbound) AddUser(ctx context.Context, u *protocol.MemoryUser)
+ 		}
+ 	}
+ 	i.users = append(i.users, u)
++	if a, ok := u.Account.(*MemoryAccount); ok {
++		a.Ctx, a.Cancel = context.WithCancel(context.Background())
++	}
+ 
+ 	// sync to multi service
+ 	// Considering implements shadowsocks2022 in xray-core may have better performance.
+@@ -138,9 +146,13 @@ func (i *MultiUserInbound) RemoveUser(ctx context.Context, email string) error {
+ 
+ 	ulen := len(i.users)
+ 
++	removed := i.users[idx]
+ 	i.users[idx] = i.users[ulen-1]
+ 	i.users[ulen-1] = nil
+ 	i.users = i.users[:ulen-1]
++	if a, ok := removed.Account.(*MemoryAccount); ok && a.Cancel != nil {
++		a.Cancel()
++	}
+ 
+ 	// sync to multi service
+ 	// Considering implements shadowsocks2022 in xray-core may have better performance.
+@@ -231,6 +243,11 @@ func (i *MultiUserInbound) NewConnection(ctx context.Context, conn net.Conn, met
+ 	userInt, _ := A.UserFromContext[int](ctx)
+ 	user := i.users[userInt]
+ 	inbound.User = user
++	if a, ok := user.Account.(*MemoryAccount); ok && a.Ctx != nil {
++		var cancel context.CancelFunc
++		ctx, cancel = c.ContextWithParents(ctx, a.Ctx)
++		defer cancel()
++	}
+ 	ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
+ 		From:   metadata.Source,
+ 		To:     metadata.Destination,
+@@ -255,6 +272,11 @@ func (i *MultiUserInbound) NewPacketConnection(ctx context.Context, conn N.Packe
+ 	userInt, _ := A.UserFromContext[int](ctx)
+ 	user := i.users[userInt]
+ 	inbound.User = user
++	if a, ok := user.Account.(*MemoryAccount); ok && a.Ctx != nil {
++		var cancel context.CancelFunc
++		ctx, cancel = c.ContextWithParents(ctx, a.Ctx)
++		defer cancel()
++	}
+ 	ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
+ 		From:   metadata.Source,
+ 		To:     metadata.Destination,

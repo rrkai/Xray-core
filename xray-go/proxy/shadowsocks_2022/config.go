@@ -1,6 +1,8 @@
 package shadowsocks_2022
 
 import (
+	"context"
+
 	"google.golang.org/protobuf/proto"
 
 	"github.com/xtls/xray-core/common/protocol"
@@ -9,6 +11,9 @@ import (
 // MemoryAccount is an account type converted from Account.
 type MemoryAccount struct {
 	Key string
+
+	Ctx    context.Context
+	Cancel context.CancelFunc
 }
 
 // AsAccount implements protocol.AsAccount.

@@ -1,0 +1,320 @@
+diff --git a/transport/internet/tls/tls.go b/transport/internet/tls/tls.go
+index df5d1cb..a277724 100644
+--- a/transport/internet/tls/tls.go
++++ b/transport/internet/tls/tls.go
+@@ -78,12 +78,15 @@ type UConn struct {
+ 
+ var _ Interface = (*UConn)(nil)
+ 
++// Chrome always closes the underlying transport directly without sending a close_notify.
+ func (c *UConn) Close() error {
+-	timer := time.AfterFunc(tlsCloseTimeout, func() {
+-		c.Conn.NetConn().Close()
+-	})
+-	defer timer.Stop()
+-	return c.Conn.Close()
++	return c.NetConn().Close()
++}
++
++func (c *UConn) HandshakeContext(ctx context.Context) error {
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	defer cancel()
++	return c.UConn.HandshakeContext(ctx)
+ }
+ 
+ func (c *UConn) HandshakeContextServerName(ctx context.Context) string {
+@@ -113,6 +116,13 @@ func (c *UConn) WebsocketHandshakeContext(ctx context.Context) error {
+ 		config.NextProtos = []string{"http/1.1"}
+ 		return c.HandshakeContext(ctx)
+ 	}
++	// Chrome won't send ApplicationSettingsExtension for h1 request
++	if slices.Equal(ALPN, []string{"http/1.1"}) {
++		c.Extensions = slices.DeleteFunc(c.Extensions, func(extension utls.TLSExtension) bool {
++			_, ok := extension.(*utls.ApplicationSettingsExtensionNew)
++			return ok
++		})
++	}
+ 	// Iterate over extensions and check for utls.ALPNExtension
+ 	hasALPNExtension := false
+ 	for _, extension := range c.Extensions {
+@@ -142,12 +152,19 @@ func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID) ne
+ 	return &UConn{UConn: utlsConn}
+ }
+ 
+-func GeneraticUClient(c net.Conn, config *tls.Config) *utls.UConn {
+-	return utls.UClient(c, copyConfig(config), utls.HelloChrome_Auto)
++// ChromeClient completes a Chrome uTLS handshake and closes c on failure.
++func ChromeClient(ctx context.Context, c net.Conn, config *tls.Config) (*UConn, error) {
++	conn := UClient(c, config, &utls.HelloChrome_Auto).(*UConn)
++	if err := conn.HandshakeContext(ctx); err != nil {
++		c.Close()
++		return nil, err
++	}
++	return conn, nil
+ }
+ 
+ func copyConfig(c *tls.Config) *utls.Config {
+ 	config := &utls.Config{
++		DynamicRecordSizingDisabled:    true,
+ 		Rand:                           c.Rand,
+ 		RootCAs:                        c.RootCAs,
+ 		ServerName:                     c.ServerName,
+diff --git a/transport/internet/tls/ech.go b/transport/internet/tls/ech.go
+index 4755cd4..763a4cf 100644
+--- a/transport/internet/tls/ech.go
++++ b/transport/internet/tls/ech.go
+@@ -15,7 +15,6 @@ import (
+ 	"sync/atomic"
+ 	"time"
+ 
+-	utls "github.com/refraction-networking/utls"
+ 	"github.com/xtls/xray-core/common/crypto"
+ 	"golang.org/x/net/http2"
+ 
+@@ -216,10 +215,7 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
+ 						if err != nil {
+ 							return nil, err
+ 						}
+-						conn = utls.UClient(conn, &utls.Config{ServerName: u.Hostname()}, utls.HelloChrome_Auto)
+-						if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
+-							return nil, err
+-						}
++						return ChromeClient(ctx, conn, &tls.Config{ServerName: u.Hostname()})
+ 					}
+ 					return conn, nil
+ 				},
+diff --git a/transport/internet/reality/config.go b/transport/internet/reality/config.go
+index 0b26621..a30d3d6 100644
+--- a/transport/internet/reality/config.go
++++ b/transport/internet/reality/config.go
+@@ -28,8 +28,9 @@ func (c *Config) GetREALITYConfig() *reality.Config {
+ 		MaxClientVer: c.MaxClientVer,
+ 		MaxTimeDiff:  time.Duration(c.MaxTimeDiff) * time.Millisecond,
+ 
+-		NextProtos:             nil, // should be nil
+-		SessionTicketsDisabled: true,
++		NextProtos:                  nil, // should be nil
++		SessionTicketsDisabled:      true,
++		DynamicRecordSizingDisabled: true,
+ 
+ 		KeyLogWriter: KeyLogWriterFromConfig(c),
+ 	}
+diff --git a/transport/internet/reality/reality.go b/transport/internet/reality/reality.go
+index 50b2e02..87e21b5 100644
+--- a/transport/internet/reality/reality.go
++++ b/transport/internet/reality/reality.go
+@@ -120,11 +120,12 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
+ 		Config: config,
+ 	}
+ 	utlsConfig := &utls.Config{
+-		VerifyPeerCertificate:  uConn.VerifyPeerCertificate,
+-		ServerName:             config.ServerName,
+-		InsecureSkipVerify:     true,
+-		SessionTicketsDisabled: true,
+-		KeyLogWriter:           KeyLogWriterFromConfig(config),
++		DynamicRecordSizingDisabled: true,
++		VerifyPeerCertificate:       uConn.VerifyPeerCertificate,
++		ServerName:                  config.ServerName,
++		InsecureSkipVerify:          true,
++		SessionTicketsDisabled:      true,
++		KeyLogWriter:                KeyLogWriterFromConfig(config),
+ 	}
+ 	if utlsConfig.ServerName == "" {
+ 		utlsConfig.ServerName = dest.Address.String()
+@@ -174,7 +175,8 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
+ 		aead.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
+ 		copy(hello.Raw[39:], hello.SessionId)
+ 	}
+-	if err := uConn.HandshakeContext(ctx); err != nil {
++	handshake := tls.UConn{UConn: uConn.UConn}
++	if err := handshake.HandshakeContext(ctx); err != nil {
+ 		return nil, err
+ 	}
+ 	if config.Show {
+diff --git a/transport/internet/grpc/dial.go b/transport/internet/grpc/dial.go
+index a8349a3..53b5254 100644
+--- a/transport/internet/grpc/dial.go
++++ b/transport/internet/grpc/dial.go
+@@ -138,10 +138,14 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
+ 				if tlsConfig != nil {
+ 					config := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
+ 					if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
+-						return tls.UClient(c, config, fingerprint), nil
+-					} else { // Fallback to normal gRPC TLS
+-						return tls.Client(c, config), nil
++						conn := tls.UClient(c, config, fingerprint).(*tls.UConn)
++						if err := conn.HandshakeContext(gctx); err != nil {
++							c.Close()
++							return nil, err
++						}
++						return conn, nil
+ 					}
++					return tls.Client(c, config), nil
+ 				}
+ 				if realityConfig != nil {
+ 					return reality.UClient(c, realityConfig, gctx, dest)
+diff --git a/app/dns/nameserver_doh.go b/app/dns/nameserver_doh.go
+index ed7f184..31b3804 100644
+--- a/app/dns/nameserver_doh.go
++++ b/app/dns/nameserver_doh.go
+@@ -3,14 +3,13 @@ package dns
+ import (
+ 	"bytes"
+ 	"context"
+-	"crypto/tls"
++	gotls "crypto/tls"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+ 	"net/url"
+ 	"time"
+ 
+-	utls "github.com/refraction-networking/utls"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/crypto"
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -23,6 +22,7 @@ import (
+ 	dns_feature "github.com/xtls/xray-core/features/dns"
+ 	"github.com/xtls/xray-core/features/routing"
+ 	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/tls"
+ 	"golang.org/x/net/http2"
+ )
+ 
+@@ -53,7 +53,7 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
+ 		Transport: &http2.Transport{
+ 			IdleConnTimeout: net.ConnIdleTimeout,
+ 			ReadIdleTimeout: net.ChromeH2KeepAlivePeriod,
+-			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
++			DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
+ 				dest, err := net.ParseDestination(network + ":" + addr)
+ 				if err != nil {
+ 					return nil, err
+@@ -99,10 +99,7 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
+ 					}
+ 				}
+ 				if !h2c {
+-					conn = utls.UClient(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
+-					if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
+-						return nil, err
+-					}
++					return tls.ChromeClient(ctx, conn, &gotls.Config{ServerName: url.Hostname()})
+ 				}
+ 				return conn, nil
+ 			},
+diff --git a/app/geodata/download.go b/app/geodata/download.go
+index e24e3e4..48b12a3 100644
+--- a/app/geodata/download.go
++++ b/app/geodata/download.go
+@@ -2,7 +2,7 @@ package geodata
+ 
+ import (
+ 	"context"
+-	"crypto/tls"
++	gotls "crypto/tls"
+ 	go_errors "errors"
+ 	"io"
+ 	"net/http"
+@@ -10,7 +10,6 @@ import (
+ 	"path/filepath"
+ 	"time"
+ 
+-	utls "github.com/refraction-networking/utls"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/platform/filesystem"
+@@ -18,6 +17,7 @@ import (
+ 	"github.com/xtls/xray-core/common/utils"
+ 	"github.com/xtls/xray-core/features/routing"
+ 	"github.com/xtls/xray-core/transport/internet/tagged"
++	"github.com/xtls/xray-core/transport/internet/tls"
+ 	"golang.org/x/net/http2"
+ )
+ 
+@@ -91,20 +91,13 @@ func newClient(baseCtx context.Context, dispatcher routing.Dispatcher, outbound
+ 	if isHTTPS {
+ 		return &http.Client{
+ 			Transport: &http2.Transport{
+-				DialTLSContext: func(ctx context.Context, network string, address string, cfg *tls.Config) (net.Conn, error) {
++				DialTLSContext: func(ctx context.Context, network string, address string, cfg *gotls.Config) (net.Conn, error) {
+ 					conn, err := dial(ctx, network, address)
+ 					if err != nil {
+ 						return nil, err
+ 					}
+ 					host, _, _ := net.SplitHostPort(address)
+-					tlsConn := utls.UClient(conn, &utls.Config{ServerName: host}, utls.HelloChrome_Auto)
+-					handshakeCtx, cancel := context.WithTimeout(ctx, idleTimeout)
+-					defer cancel()
+-					if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
+-						conn.Close()
+-						return nil, err
+-					}
+-					return tlsConn, nil
++					return tls.ChromeClient(ctx, conn, &gotls.Config{ServerName: host})
+ 				},
+ 			},
+ 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+diff --git a/main/commands/all/tls/ping.go b/main/commands/all/tls/ping.go
+index f64de0e..8720e80 100644
+--- a/main/commands/all/tls/ping.go
++++ b/main/commands/all/tls/ping.go
+@@ -1,6 +1,7 @@
+ package tls
+ 
+ import (
++	"context"
+ 	gotls "crypto/tls"
+ 	"crypto/x509"
+ 	"encoding/hex"
+@@ -76,22 +77,21 @@ func executePing(cmd *base.Command, args []string) {
+ 		if err != nil {
+ 			base.Fatalf("Failed to dial tcp: %s", err)
+ 		}
+-		tlsConn := GeneraticUClient(tcpConn, &gotls.Config{
++		tlsConn, err := ChromeClient(context.Background(), tcpConn, &gotls.Config{
+ 			InsecureSkipVerify: true,
+ 			NextProtos:         []string{"h2", "http/1.1"},
+ 			MaxVersion:         gotls.VersionTLS13,
+ 			MinVersion:         gotls.VersionTLS12,
+ 		})
+-		err = tlsConn.Handshake()
+ 		if err != nil {
+ 			fmt.Println("Handshake failure: ", err)
+ 		} else {
+ 			fmt.Println("Handshake succeeded")
+-			printTLSConnDetail(tabWriter, tlsConn)
++			printTLSConnDetail(tabWriter, tlsConn.UConn)
+ 			printCertificates(tabWriter, tlsConn.ConnectionState().PeerCertificates)
+ 			tabWriter.Flush()
++			tlsConn.Close()
+ 		}
+-		tlsConn.Close()
+ 	}
+ 
+ 	fmt.Println("-------------------")
+@@ -101,22 +101,21 @@ func executePing(cmd *base.Command, args []string) {
+ 		if err != nil {
+ 			base.Fatalf("Failed to dial tcp: %s", err)
+ 		}
+-		tlsConn := GeneraticUClient(tcpConn, &gotls.Config{
++		tlsConn, err := ChromeClient(context.Background(), tcpConn, &gotls.Config{
+ 			ServerName: domain,
+ 			NextProtos: []string{"h2", "http/1.1"},
+ 			MaxVersion: gotls.VersionTLS13,
+ 			MinVersion: gotls.VersionTLS12,
+ 		})
+-		err = tlsConn.Handshake()
+ 		if err != nil {
+ 			fmt.Println("Handshake failure: ", err)
+ 		} else {
+ 			fmt.Println("Handshake succeeded")
+-			printTLSConnDetail(tabWriter, tlsConn)
++			printTLSConnDetail(tabWriter, tlsConn.UConn)
+ 			printCertificates(tabWriter, tlsConn.ConnectionState().PeerCertificates)
+ 			tabWriter.Flush()
++			tlsConn.Close()
+ 		}
+-		tlsConn.Close()
+ 	}
+ 
+ 	fmt.Println("-------------------")

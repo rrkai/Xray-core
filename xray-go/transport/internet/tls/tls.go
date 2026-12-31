@@ -78,12 +78,15 @@ type UConn struct {
 
 var _ Interface = (*UConn)(nil)
 
+// Chrome always closes the underlying transport directly without sending a close_notify.
 func (c *UConn) Close() error {
-	timer := time.AfterFunc(tlsCloseTimeout, func() {
-		c.Conn.NetConn().Close()
-	})
-	defer timer.Stop()
-	return c.Conn.Close()
+	return c.NetConn().Close()
+}
+
+func (c *UConn) HandshakeContext(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return c.UConn.HandshakeContext(ctx)
 }
 
 func (c *UConn) HandshakeContextServerName(ctx context.Context) string {
@@ -112,6 +115,13 @@ func (c *UConn) WebsocketHandshakeContext(ctx context.Context) error {
 	if config.EncryptedClientHelloConfigList != nil {
 		config.NextProtos = []string{"http/1.1"}
 		return c.HandshakeContext(ctx)
+	}
+	// Chrome won't send ApplicationSettingsExtension for h1 request
+	if slices.Equal(ALPN, []string{"http/1.1"}) {
+		c.Extensions = slices.DeleteFunc(c.Extensions, func(extension utls.TLSExtension) bool {
+			_, ok := extension.(*utls.ApplicationSettingsExtensionNew)
+			return ok
+		})
 	}
 	// Iterate over extensions and check for utls.ALPNExtension
 	hasALPNExtension := false
@@ -142,12 +152,19 @@ func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID) ne
 	return &UConn{UConn: utlsConn}
 }
 
-func GeneraticUClient(c net.Conn, config *tls.Config) *utls.UConn {
-	return utls.UClient(c, copyConfig(config), utls.HelloChrome_Auto)
+// ChromeClient completes a Chrome uTLS handshake and closes c on failure.
+func ChromeClient(ctx context.Context, c net.Conn, config *tls.Config) (*UConn, error) {
+	conn := UClient(c, config, &utls.HelloChrome_Auto).(*UConn)
+	if err := conn.HandshakeContext(ctx); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 func copyConfig(c *tls.Config) *utls.Config {
 	config := &utls.Config{
+		DynamicRecordSizingDisabled:    true,
 		Rand:                           c.Rand,
 		RootCAs:                        c.RootCAs,
 		ServerName:                     c.ServerName,
