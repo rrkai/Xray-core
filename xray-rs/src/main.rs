@@ -4,10 +4,17 @@ use xray_rs::config::XrayConfig;
 use xray_rs::{api, logging, log_info, CUSTOM_VERSION};
 
 fn print_version() {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
     println!(
-        "{} (Xray, Penetrates Everything.) Custom (rust xray-rs {} linux/amd64)",
+        "{} (Xray, Penetrates Everything.) Custom (rust xray-rs {} {}/{})",
         CUSTOM_VERSION,
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        arch
     );
     println!("A unified platform for anti-censorship.");
 }

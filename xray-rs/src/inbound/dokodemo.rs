@@ -125,13 +125,11 @@ mod udp_orig {
     struct MsgHdr {
         name: *mut c_void,
         namelen: u32,
-        _pad1: u32,
         iov: *mut IoVec,
         iovlen: usize,
         control: *mut c_void,
         controllen: usize,
         flags: i32,
-        _pad2: i32,
     }
 
     extern "C" {
@@ -195,13 +193,11 @@ mod udp_orig {
         let mut msg = MsgHdr {
             name: name.as_mut_ptr() as *mut c_void,
             namelen: name.len() as u32,
-            _pad1: 0,
             iov: &mut iov,
             iovlen: 1,
             control: ctrl.as_mut_ptr() as *mut c_void,
             controllen: std::mem::size_of_val(&ctrl),
             flags: 0,
-            _pad2: 0,
         };
         let rc = unsafe { recvmsg(socket.as_raw_fd(), &mut msg, 0) };
         if rc < 0 {
@@ -216,39 +212,34 @@ mod udp_orig {
         let ctrl_bytes = unsafe {
             std::slice::from_raw_parts(ctrl.as_ptr() as *const u8, ctrl_len)
         };
+        let usize_len = std::mem::size_of::<usize>();
+        let hdr_len = usize_len + 8;
         let mut off = 0usize;
-        while off + 16 <= ctrl_len {
-            let cmsg_len = usize::from_ne_bytes([
-                ctrl_bytes[off],
-                ctrl_bytes[off + 1],
-                ctrl_bytes[off + 2],
-                ctrl_bytes[off + 3],
-                ctrl_bytes[off + 4],
-                ctrl_bytes[off + 5],
-                ctrl_bytes[off + 6],
-                ctrl_bytes[off + 7],
-            ]);
+        while off + hdr_len <= ctrl_len {
+            let mut len_bytes = [0u8; std::mem::size_of::<usize>()];
+            len_bytes.copy_from_slice(&ctrl_bytes[off..off + usize_len]);
+            let cmsg_len = usize::from_ne_bytes(len_bytes);
             let level = i32::from_ne_bytes([
-                ctrl_bytes[off + 8],
-                ctrl_bytes[off + 9],
-                ctrl_bytes[off + 10],
-                ctrl_bytes[off + 11],
+                ctrl_bytes[off + usize_len],
+                ctrl_bytes[off + usize_len + 1],
+                ctrl_bytes[off + usize_len + 2],
+                ctrl_bytes[off + usize_len + 3],
             ]);
             let ctype = i32::from_ne_bytes([
-                ctrl_bytes[off + 12],
-                ctrl_bytes[off + 13],
-                ctrl_bytes[off + 14],
-                ctrl_bytes[off + 15],
+                ctrl_bytes[off + usize_len + 4],
+                ctrl_bytes[off + usize_len + 5],
+                ctrl_bytes[off + usize_len + 6],
+                ctrl_bytes[off + usize_len + 7],
             ]);
-            if cmsg_len < 16 || off + cmsg_len > ctrl_len {
+            if cmsg_len < hdr_len || off + cmsg_len > ctrl_len {
                 break;
             }
             if (level == 0 && ctype == 20) || (level == 41 && ctype == 74) {
-                if let Some(addr) = parse_sockaddr(&ctrl_bytes[off + 16..off + cmsg_len]) {
+                if let Some(addr) = parse_sockaddr(&ctrl_bytes[off + hdr_len..off + cmsg_len]) {
                     orig_dst = Some(addr);
                 }
             }
-            let step = (cmsg_len + 7) & !7;
+            let step = (cmsg_len + usize_len - 1) & !(usize_len - 1);
             if step == 0 {
                 break;
             }
