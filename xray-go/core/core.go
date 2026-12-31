@@ -24,7 +24,7 @@ var (
 )
 
 // CustomVersion names this custom kernel build as Xray-Go v<yy>.<release>.
-const CustomVersion = "Xray-Go v27.1"
+const CustomVersion = "Xray-Go v26.99"
 
 var (
 	build    = "Custom"
