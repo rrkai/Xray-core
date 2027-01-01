@@ -1043,14 +1043,9 @@ pub async fn accept_reality(
                 .key_shares
                 .iter()
                 .any(|(g, d)| *g == GROUP_X25519_MLKEM768 && d.len() == MLKEM768_EK_LEN + 32);
-        let mut provider = rustls::crypto::ring::default_provider();
-        provider.kx_groups = if use_hybrid {
-            vec![crate::pq_kx::X25519MLKEM768]
-        } else {
-            vec![crate::pq_kx::X25519]
-        };
+        let provider = reality_server_provider(use_hybrid);
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(temp.pkcs8.clone()));
-        let mut server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| format!("failed to build REALITY server config: {e}"))?
             .with_no_client_auth()
@@ -1105,6 +1100,64 @@ pub async fn accept_reality(
     Err(format!(
         "REALITY: forwarded fallback connection from {peer}: {fail_reason}"
     ))
+}
+
+fn reality_server_provider(hybrid: bool) -> Arc<rustls::crypto::CryptoProvider> {
+    static X25519_ONLY: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    static HYBRID: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    let cell = if hybrid { &HYBRID } else { &X25519_ONLY };
+    cell.get_or_init(|| {
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = if hybrid {
+            vec![crate::pq_kx::X25519MLKEM768]
+        } else {
+            vec![crate::pq_kx::X25519]
+        };
+        Arc::new(provider)
+    })
+    .clone()
+}
+
+fn reality_client_provider(fingerprint: &str) -> Arc<rustls::crypto::CryptoProvider> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, Arc<rustls::crypto::CryptoProvider>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some(provider) = cache.lock().unwrap().get(fingerprint) {
+        return provider.clone();
+    }
+    let browser_profile = crate::transport::browser_profile_for_fingerprint(fingerprint);
+    let mut provider = rustls::crypto::ring::default_provider();
+    if browser_profile.is_some() {
+        crate::transport::apply_cipher_profile(&mut provider, fingerprint);
+        crate::transport::apply_kx_profile(&mut provider, fingerprint);
+        let mut replaced = false;
+        let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = Vec::new();
+        for &group in &provider.kx_groups {
+            if group.name() == rustls::NamedGroup::X25519 {
+                if !replaced {
+                    groups.push(crate::pq_kx::X25519);
+                    replaced = true;
+                }
+            } else {
+                groups.push(group);
+            }
+        }
+        if !replaced {
+            groups.push(crate::pq_kx::X25519);
+        }
+        provider.kx_groups = groups;
+    } else {
+        if !fingerprint.is_empty() && fingerprint != "unsafe" && fingerprint != "hellogolang" {
+            crate::transport::apply_cipher_profile(&mut provider, fingerprint);
+        }
+        provider.kx_groups = vec![crate::pq_kx::X25519];
+    }
+    let provider = Arc::new(provider);
+    cache
+        .lock()
+        .unwrap()
+        .insert(fingerprint.to_string(), provider.clone());
+    provider
 }
 
 async fn handshake_server_stream(
@@ -1572,36 +1625,7 @@ pub async fn connect_reality(
     });
     let browser_profile =
         crate::transport::browser_profile_for_fingerprint(&settings.fingerprint);
-    let mut provider = rustls::crypto::ring::default_provider();
-    if browser_profile.is_some() {
-        crate::transport::apply_cipher_profile(&mut provider, &settings.fingerprint);
-        crate::transport::apply_kx_profile(&mut provider, &settings.fingerprint);
-        let mut replaced = false;
-        let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = Vec::new();
-        for &group in &provider.kx_groups {
-            if group.name() == rustls::NamedGroup::X25519 {
-                if !replaced {
-                    groups.push(crate::pq_kx::X25519);
-                    replaced = true;
-                }
-            } else {
-                groups.push(group);
-            }
-        }
-        if !replaced {
-            groups.push(crate::pq_kx::X25519);
-        }
-        provider.kx_groups = groups;
-    } else {
-        if !settings.fingerprint.is_empty()
-            && settings.fingerprint != "unsafe"
-            && settings.fingerprint != "hellogolang"
-        {
-            crate::transport::apply_cipher_profile(&mut provider, &settings.fingerprint);
-        }
-        provider.kx_groups = vec![crate::pq_kx::X25519];
-    }
-    let provider = Arc::new(provider);
+    let provider = reality_client_provider(&settings.fingerprint);
     let verifier = Arc::new(RealityClientVerifier {
         provider: provider.clone(),
         auth_key: auth_key.clone(),

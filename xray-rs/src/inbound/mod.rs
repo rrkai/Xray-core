@@ -247,14 +247,28 @@ async fn process_accepted_connection(
     let base: BoxedStream = Box::new(crate::proxy::CancelableStream::new(base, cancel));
     crate::app::ACTIVE_CONN_ID
         .scope(conn_id, async move {
-    let (stream, tls_info) = match crate::transport::accept_inbound(&prepared, base, peer, local_addr).await {
-        Ok(v) => v,
-        Err(e) => {
+    let handshake_timeout = app.policy.user_policy(0).handshake;
+    let (stream, tls_info) = match tokio::time::timeout(
+        handshake_timeout,
+        crate::transport::accept_inbound(&prepared, base, peer, local_addr),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
             crate::log_debug!(
                 "inbound {} transport handshake from {} failed: {}",
                 spec.tag,
                 peer,
                 e
+            );
+            return;
+        }
+        Err(_) => {
+            crate::log_debug!(
+                "inbound {} transport handshake from {} timed out",
+                spec.tag,
+                peer
             );
             return;
         }

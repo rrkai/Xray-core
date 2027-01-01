@@ -67,6 +67,24 @@ impl OnlineMap {
     }
 }
 
+pub(crate) struct OnlineIpGuard {
+    map: Arc<OnlineMap>,
+    ip: String,
+}
+
+impl OnlineIpGuard {
+    pub(crate) fn new(map: Arc<OnlineMap>, ip: String) -> Self {
+        map.add_ip(&ip);
+        Self { map, ip }
+    }
+}
+
+impl Drop for OnlineIpGuard {
+    fn drop(&mut self) {
+        self.map.remove_ip(&self.ip);
+    }
+}
+
 pub struct StatsManager {
     counters: RwLock<HashMap<String, Arc<AtomicI64>>>,
     online_maps: Mutex<HashMap<String, Arc<OnlineMap>>>,
@@ -98,6 +116,13 @@ impl StatsManager {
 
     pub fn get_counter(&self, name: &str) -> Option<Arc<AtomicI64>> {
         self.counters.read().unwrap().get(name).cloned()
+    }
+
+    pub fn remove_counters_with_prefix(&self, prefix: &str) {
+        self.counters
+            .write()
+            .unwrap()
+            .retain(|name, _| !name.starts_with(prefix));
     }
 
     pub fn add(&self, name: &str, delta: i64) {

@@ -86,7 +86,7 @@ fn decode_addons_flow(data: &[u8]) -> Result<String, String> {
             2 => {
                 let (len, ni) = read_varint(data, i)?;
                 i = ni;
-                if i + len > data.len() {
+                if len > data.len() - i {
                     return Err("truncated addons field".to_string());
                 }
                 if (tag >> 3) == 1 {
@@ -206,8 +206,9 @@ pub async fn handle_inbound(
         stream
     };
     let mut tee = crate::fallback::TeeStream::new(stream);
-    let parsed: Result<(crate::users::UserEntry, String, u8, Destination, [u8; 16]), String> =
-        async {
+    let handshake_timeout = app.policy.user_policy(0).handshake;
+    let parsed: Result<(std::sync::Arc<crate::users::UserEntry>, String, u8, Destination, [u8; 16]), String> =
+        match tokio::time::timeout(handshake_timeout, async {
             let mut ver = [0u8; 1];
             tee.read_exact(&mut ver)
                 .await
@@ -222,9 +223,8 @@ pub async fn handle_inbound(
             let uuid_str = uuid_to_string(&id);
             let user = cfg
                 .users
-                .find(|u| u.id.eq_ignore_ascii_case(&uuid_str))
-                .ok_or_else(|| format!("invalid vless user id {uuid_str}"))?
-                .clone();
+                .find_by_id(&uuid_str)
+                .ok_or_else(|| format!("invalid vless user id {uuid_str}"))?;
             let mut addons_len = [0u8; 1];
             tee.read_exact(&mut addons_len)
                 .await
@@ -274,8 +274,12 @@ pub async fn handle_inbound(
                 other => return Err(format!("unknown vless request flow {other}")),
             }
             Ok((user, flow, cmd[0], target, id))
-        }
-        .await;
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err("vless request header read timed out".to_string()),
+        };
     let (user, flow, cmd, target, id) = match parsed {
         Ok(v) => v,
         Err(e) => {
@@ -318,7 +322,7 @@ pub async fn handle_inbound(
             app.handle_tcp(
                 tag,
                 "vless",
-                Some(user.email),
+                Some(user.email.clone()),
                 peer,
                 local,
                 vless_route,
@@ -334,7 +338,7 @@ pub async fn handle_inbound(
             app.handle_udp_packets(
                 tag,
                 "vless",
-                Some(user.email),
+                Some(user.email.clone()),
                 peer,
                 local,
                 vless_route,
@@ -357,7 +361,7 @@ pub async fn handle_inbound(
             app.handle_xudp_mux(
                 tag,
                 "vless",
-                Some(user.email),
+                Some(user.email.clone()),
                 peer,
                 local,
                 vless_route,

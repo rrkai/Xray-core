@@ -305,7 +305,7 @@ async fn read_body_all<R: AsyncBufRead + Unpin>(
                     }
                     break;
                 }
-                if out.len() + size as usize > limit {
+                if size > limit.saturating_sub(out.len()) as u64 {
                     return Err("too_large".to_string());
                 }
                 let mut rem = size;
@@ -1427,7 +1427,7 @@ impl H2Writer {
 impl AsyncWrite for H2Writer {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         if self.ended {
@@ -1436,8 +1436,35 @@ impl AsyncWrite for H2Writer {
                 "h2 stream ended",
             )));
         }
-        match self.send.send_data(Bytes::copy_from_slice(buf), false) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        self.send.reserve_capacity(buf.len());
+        let mut cap = self.send.capacity();
+        if cap == 0 {
+            match self.send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "h2 stream ended",
+                    )))
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        e.to_string(),
+                    )))
+                }
+                Poll::Ready(Some(Ok(_))) => cap = self.send.capacity(),
+            }
+        }
+        let take = buf.len().min(cap);
+        if take == 0 {
+            return Poll::Pending;
+        }
+        match self.send.send_data(Bytes::copy_from_slice(&buf[..take]), false) {
+            Ok(()) => Poll::Ready(Ok(take)),
             Err(e) => Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 e.to_string(),
@@ -1510,6 +1537,9 @@ impl AsyncRead for H2BodyReader {
                     self.eof = true;
                 }
                 Poll::Ready(Some(Ok(chunk))) => {
+                    if let Some(recv) = self.recv.as_mut() {
+                        let _ = recv.flow_control().release_capacity(chunk.len());
+                    }
                     self.cur = chunk;
                     self.pos = 0;
                 }
@@ -1566,6 +1596,7 @@ async fn forward_h2_body_to_tx(
         match std::future::poll_fn(|cx| recv.poll_data(cx)).await {
             None => return Ok(()),
             Some(Ok(chunk)) => {
+                let _ = recv.flow_control().release_capacity(chunk.len());
                 if !chunk.is_empty() {
                     if tx.send(chunk.to_vec()).await.is_err() {
                         return Ok(());
@@ -1592,7 +1623,8 @@ async fn read_h2_body_all(recv: h2::RecvStream, limit: usize) -> Result<Vec<u8>,
         match std::future::poll_fn(|cx| recv.poll_data(cx)).await {
             None => return Ok(out),
             Some(Ok(chunk)) => {
-                if out.len() + chunk.len() > limit {
+                let _ = recv.flow_control().release_capacity(chunk.len());
+                if chunk.len() > limit.saturating_sub(out.len()) {
                     return Err("too_large".to_string());
                 }
                 out.extend_from_slice(&chunk);
@@ -2403,8 +2435,11 @@ async fn send_h1_packet(
             }
             let mut recv = resp.into_body();
             while let Some(res) = std::future::poll_fn(|cx| recv.poll_data(cx)).await {
-                if res.is_err() {
-                    break;
+                match res {
+                    Ok(chunk) => {
+                        let _ = recv.flow_control().release_capacity(chunk.len());
+                    }
+                    Err(_) => break,
                 }
             }
             Ok(())
@@ -2569,6 +2604,9 @@ impl AsyncRead for H2TunnelStream {
                 }
                 Some(Poll::Pending) => return Poll::Pending,
                 Some(Poll::Ready(Some(Ok(chunk)))) => {
+                    if let Some(H2RecvState::Ready(recv)) = self.recv.as_mut() {
+                        let _ = recv.flow_control().release_capacity(chunk.len());
+                    }
                     self.cur = chunk;
                     self.pos = 0;
                 }
@@ -2589,7 +2627,7 @@ impl AsyncRead for H2TunnelStream {
 impl AsyncWrite for H2TunnelStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         if self.send_ended {
@@ -2598,17 +2636,47 @@ impl AsyncWrite for H2TunnelStream {
                 "xhttp h2 send ended",
             )));
         }
-        match self.send.as_mut() {
-            Some(send) => match send.send_data(Bytes::copy_from_slice(buf), false) {
-                Ok(()) => Poll::Ready(Ok(buf.len())),
-                Err(e) => Poll::Ready(Err(std::io::Error::new(
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let send = match self.send.as_mut() {
+            Some(send) => send,
+            None => {
+                return Poll::Ready(Err(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
-                    e.to_string(),
-                ))),
-            },
-            None => Poll::Ready(Err(std::io::Error::new(
+                    "xhttp h2 send missing",
+                )))
+            }
+        };
+        send.reserve_capacity(buf.len());
+        let mut cap = send.capacity();
+        if cap == 0 {
+            match send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "xhttp h2 send ended",
+                    )))
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        e.to_string(),
+                    )))
+                }
+                Poll::Ready(Some(Ok(_))) => cap = send.capacity(),
+            }
+        }
+        let take = buf.len().min(cap);
+        if take == 0 {
+            return Poll::Pending;
+        }
+        match send.send_data(Bytes::copy_from_slice(&buf[..take]), false) {
+            Ok(()) => Poll::Ready(Ok(take)),
+            Err(e) => Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
-                "xhttp h2 send missing",
+                e.to_string(),
             ))),
         }
     }
@@ -2643,7 +2711,7 @@ impl H2SendWriter {
 impl AsyncWrite for H2SendWriter {
     fn poll_write(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         if self.ended {
@@ -2652,17 +2720,47 @@ impl AsyncWrite for H2SendWriter {
                 "xhttp h2 send ended",
             )));
         }
-        match self.send.as_mut() {
-            Some(send) => match send.send_data(Bytes::copy_from_slice(buf), false) {
-                Ok(()) => Poll::Ready(Ok(buf.len())),
-                Err(e) => Poll::Ready(Err(std::io::Error::new(
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let send = match self.send.as_mut() {
+            Some(send) => send,
+            None => {
+                return Poll::Ready(Err(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
-                    e.to_string(),
-                ))),
-            },
-            None => Poll::Ready(Err(std::io::Error::new(
+                    "xhttp h2 send missing",
+                )))
+            }
+        };
+        send.reserve_capacity(buf.len());
+        let mut cap = send.capacity();
+        if cap == 0 {
+            match send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "xhttp h2 send ended",
+                    )))
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        e.to_string(),
+                    )))
+                }
+                Poll::Ready(Some(Ok(_))) => cap = send.capacity(),
+            }
+        }
+        let take = buf.len().min(cap);
+        if take == 0 {
+            return Poll::Pending;
+        }
+        match send.send_data(Bytes::copy_from_slice(&buf[..take]), false) {
+            Ok(()) => Poll::Ready(Ok(take)),
+            Err(e) => Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
-                "xhttp h2 send missing",
+                e.to_string(),
             ))),
         }
     }
@@ -3178,8 +3276,11 @@ async fn connect_stream_up(
                 if let Ok(resp) = fut.await {
                     let mut recv = resp.into_body();
                     while let Some(res) = std::future::poll_fn(|cx| recv.poll_data(cx)).await {
-                        if res.is_err() {
-                            break;
+                        match res {
+                            Ok(chunk) => {
+                                let _ = recv.flow_control().release_capacity(chunk.len());
+                            }
+                            Err(_) => break,
                         }
                     }
                 }

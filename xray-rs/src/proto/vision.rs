@@ -118,8 +118,9 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// left from an earlier write. Returns the end offset of the last complete
 /// application-data record (0 if none or if a handshake record was seen), how
 /// many bytes of the trailing record are still missing (-1 if not TLS records),
-/// and the trailing record type.
-fn tls_record_end(buf: &[u8], skip: i32, initial_type: u8) -> (i32, i32, u8) {
+/// the trailing record type, and the start offset of any trailing partial record
+/// header (1-4 bytes) that must be carried into the next write to keep alignment.
+fn tls_record_end(buf: &[u8], skip: i32, initial_type: u8) -> (i32, i32, u8, usize) {
     let mut i = skip.max(0) as usize;
     let mut end: i32 = 0;
     let mut typ = initial_type;
@@ -130,7 +131,7 @@ fn tls_record_end(buf: &[u8], skip: i32, initial_type: u8) -> (i32, i32, u8) {
     while i + 5 <= buf.len() {
         typ = buf[i];
         if typ < 0x14 || typ > 0x17 || buf[i + 1] != 0x03 {
-            return (0, -1, 0);
+            return (0, -1, 0, buf.len());
         }
         handshake = handshake || typ == 0x16;
         let next = i + 5 + ((buf[i + 3] as usize) << 8 | buf[i + 4] as usize);
@@ -143,9 +144,9 @@ fn tls_record_end(buf: &[u8], skip: i32, initial_type: u8) -> (i32, i32, u8) {
         end = 0;
     }
     if i < buf.len() {
-        return (end, -1, 0);
+        return (end, -1, 0, i);
     }
-    (end, i as i32 - buf.len() as i32, typ)
+    (end, i as i32 - buf.len() as i32, typ, buf.len())
 }
 
 /// VLESS Vision (xtls-rprx-vision) framing layer.
@@ -176,6 +177,7 @@ pub struct VisionStream {
     tls: VisionTlsState,
     record_remaining: i32,
     record_type: u8,
+    record_carry: Vec<u8>,
 }
 
 impl VisionStream {
@@ -204,6 +206,7 @@ impl VisionStream {
             tls: VisionTlsState::new(),
             record_remaining: -1,
             record_type: 0,
+            record_carry: Vec::new(),
         }
     }
 
@@ -714,8 +717,21 @@ impl AsyncWrite for VisionStream {
         let mut is_complete = false;
         let mut head_len = buf.len();
         if this.tls.is_tls {
-            let (end, remaining, typ) =
-                tls_record_end(buf, this.record_remaining, this.record_type);
+            let (end, remaining, typ) = if this.record_carry.is_empty() {
+                let (end, rem, typ, tail) =
+                    tls_record_end(buf, this.record_remaining, this.record_type);
+                this.record_carry = buf[tail..].to_vec();
+                (end, rem, typ)
+            } else {
+                // Previous write ended mid record-header: prepend the carried
+                // bytes so parsing stays aligned across the write boundary.
+                let mut combined = std::mem::take(&mut this.record_carry);
+                let hdr_len = combined.len();
+                combined.extend_from_slice(buf);
+                let (end, rem, typ, tail) = tls_record_end(&combined, 0, 0);
+                this.record_carry = combined[tail..].to_vec();
+                ((end - hdr_len as i32).max(0), rem, typ)
+            };
             this.record_remaining = remaining;
             this.record_type = typ;
             if end > 0 {
@@ -866,11 +882,11 @@ mod tests {
     fn tls_record_end_tracks_partial_records_across_writes() {
         // Application data record split across two writes.
         let rec = [0x17, 0x03, 0x03, 0x00, 0x05, b'a', b'b', b'c', b'd', b'e'];
-        let (end, rem, typ) = tls_record_end(&rec[..7], 0, 0);
+        let (end, rem, typ, _) = tls_record_end(&rec[..7], 0, 0);
         assert_eq!(end, 0);
         assert_eq!(rem, 3);
         assert_eq!(typ, 0x17);
-        let (end, rem, typ) = tls_record_end(&rec[7..], rem, typ);
+        let (end, rem, typ, _) = tls_record_end(&rec[7..], rem, typ);
         assert_eq!(end, 3);
         assert_eq!(rem, 0);
         assert_eq!(typ, 0x17);
@@ -879,7 +895,7 @@ mod tests {
         // after the first complete record and report the trailing remainder.
         let mut buf = rec.to_vec();
         buf.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x04, 0x01]);
-        let (end, rem, typ) = tls_record_end(&buf, 0, 0);
+        let (end, rem, typ, _) = tls_record_end(&buf, 0, 0);
         assert_eq!(end, rec.len() as i32);
         assert_eq!(rem, 3);
         assert_eq!(typ, 0x17);
@@ -887,7 +903,33 @@ mod tests {
         // Handshake record in the same write delays the direct switch.
         let mut hs = vec![0x16, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00];
         hs.extend_from_slice(&rec);
-        let (end, _, _) = tls_record_end(&hs, 0, 0);
+        let (end, _, _, _) = tls_record_end(&hs, 0, 0);
         assert_eq!(end, 0);
+    }
+
+    #[test]
+    fn tls_record_end_partial_header_carry_keeps_alignment() {
+        // First write ends mid record-header (3 of 5 bytes). The trailing bytes
+        // must be carried, not dropped, or the next write desyncs permanently.
+        let rec = [0x17, 0x03, 0x03, 0x00, 0x05, b'a', b'b', b'c', b'd', b'e'];
+        let mut w1 = rec.to_vec();
+        w1.extend_from_slice(&[0x17, 0x03, 0x03]);
+        let (end, rem, _typ, tail) = tls_record_end(&w1, 0, 0);
+        assert_eq!(end, rec.len() as i32);
+        assert_eq!(rem, -1);
+        assert_eq!(tail, rec.len());
+        let carry = w1[tail..].to_vec();
+        assert_eq!(carry, [0x17, 0x03, 0x03]);
+
+        // Second write completes the header (2 bytes) plus a 4-byte body.
+        let w2 = [0x00, 0x04, 0x01, 0x02, 0x03, 0x04];
+        let mut combined = carry;
+        let hdr_len = combined.len();
+        combined.extend_from_slice(&w2);
+        let (end, rem, typ, tail) = tls_record_end(&combined, 0, 0);
+        assert_eq!(end - hdr_len as i32, w2.len() as i32);
+        assert_eq!(rem, 0);
+        assert_eq!(typ, 0x17);
+        assert_eq!(tail, combined.len());
     }
 }

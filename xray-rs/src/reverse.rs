@@ -600,7 +600,9 @@ pub fn spawn_bridge(
     outbound: Arc<OutboundSpec>,
 ) -> tokio::task::JoinHandle<()> {
     let workers: Arc<Mutex<Vec<BridgeWorker>>> = Arc::new(Mutex::new(Vec::new()));
+    let cancel = crate::proxy::ConnectionCancel::new();
     tokio::spawn(async move {
+        let _cancel_on_drop = CancelOnDrop(cancel.clone());
         loop {
             {
                 let mut list = workers.lock().unwrap();
@@ -631,6 +633,7 @@ pub fn spawn_bridge(
                         cfg.clone(),
                         outbound.clone(),
                         worker,
+                        cancel.clone(),
                     );
                 }
             }
@@ -639,12 +642,21 @@ pub fn spawn_bridge(
     })
 }
 
+struct CancelOnDrop(Arc<crate::proxy::ConnectionCancel>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 fn spawn_bridge_worker_task(
     app: Arc<App>,
     tag: String,
     cfg: VlessClientConfig,
     outbound: Arc<OutboundSpec>,
     worker: BridgeWorker,
+    cancel: Arc<crate::proxy::ConnectionCancel>,
 ) {
     tokio::spawn(async move {
         let env = crate::outbound::DialEnv::from_outbound(&outbound, None, 0);
@@ -665,7 +677,7 @@ fn spawn_bridge_worker_task(
             }
         };
         worker.connected.store(true, Ordering::SeqCst);
-        run_bridge_mux(app, tag, cfg.email, stream, worker.clone()).await;
+        run_bridge_mux(app, tag, cfg.email, stream, worker.clone(), cancel).await;
         worker.connected.store(false, Ordering::SeqCst);
         worker.closed.store(true, Ordering::SeqCst);
     });
@@ -682,6 +694,7 @@ async fn run_bridge_mux(
     email: String,
     stream: BoxedStream,
     worker: BridgeWorker,
+    cancel: Arc<crate::proxy::ConnectionCancel>,
 ) {
     let (mut cr, mut cw) = tokio::io::split(stream);
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -698,7 +711,11 @@ async fn run_bridge_mux(
         Arc::new(Mutex::new(HashMap::new()));
 
     loop {
-        let Some(item) = read_mux_frame_opts(&mut cr, true).await else {
+        let item = tokio::select! {
+            _ = cancel.cancelled() => None,
+            item = read_mux_frame_opts(&mut cr, true) => item,
+        };
+        let Some(item) = item else {
             break;
         };
         let frame = match item {

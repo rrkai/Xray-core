@@ -55,20 +55,26 @@ fn pow_mod(mut base: u32, mut exp: u32) -> u16 {
     acc as u16
 }
 
-fn zetas_table() -> [u16; 128] {
-    let mut out = [0u16; 128];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = pow_mod(17, bitrev7(i as u8) as u32);
-    }
-    out
+fn zetas_table() -> &'static [u16; 128] {
+    static Z: std::sync::OnceLock<[u16; 128]> = std::sync::OnceLock::new();
+    Z.get_or_init(|| {
+        let mut out = [0u16; 128];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = pow_mod(17, bitrev7(i as u8) as u32);
+        }
+        out
+    })
 }
 
-fn gammas_table() -> [u16; 128] {
-    let mut out = [0u16; 128];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = pow_mod(17, 2 * bitrev7(i as u8) as u32 + 1);
-    }
-    out
+fn gammas_table() -> &'static [u16; 128] {
+    static G: std::sync::OnceLock<[u16; 128]> = std::sync::OnceLock::new();
+    G.get_or_init(|| {
+        let mut out = [0u16; 128];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = pow_mod(17, 2 * bitrev7(i as u8) as u32 + 1);
+        }
+        out
+    })
 }
 
 fn ntt(f: Poly) -> NttPoly {

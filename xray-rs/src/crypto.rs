@@ -63,15 +63,24 @@ pub fn ss_password_to_key(password: &str, key_len: usize) -> Vec<u8> {
 
 mod md5_compat {
     // Minimal MD5 implementation (RFC 1321) to avoid an extra dependency.
+    fn md5_k() -> &'static [u32; 64] {
+        static K: std::sync::OnceLock<[u32; 64]> = std::sync::OnceLock::new();
+        K.get_or_init(|| {
+            let mut k = [0u32; 64];
+            for (i, slot) in k.iter_mut().enumerate() {
+                *slot = (((i + 1) as f64).sin().abs() * 4294967296.0) as u32;
+            }
+            k
+        })
+    }
+
     pub fn md5(input: &[u8]) -> Vec<u8> {
         const S: [u32; 64] = [
             7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
             5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16,
             23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
         ];
-        let k: Vec<u32> = (0..64)
-            .map(|i| (((i + 1) as f64).sin().abs() * 4294967296.0) as u32)
-            .collect();
+        let k = md5_k();
         let mut a0: u32 = 0x67452301;
         let mut b0: u32 = 0xefcdab89;
         let mut c0: u32 = 0x98badcfe;

@@ -542,8 +542,23 @@ fn derive_keypair(seed: &[u8; 32]) -> (Vec<u8>, SecretKey) {
     (pk, sk)
 }
 
-pub fn sign_message(seed: &[u8; 32], msg: &[u8]) -> Vec<u8> {
+fn secret_key_for_seed(seed: &[u8; 32]) -> std::sync::Arc<SecretKey> {
+    static CACHE: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<[u8; 32], std::sync::Arc<SecretKey>>>,
+    > = OnceLock::new();
+    let cache =
+        CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(sk) = cache.lock().unwrap().get(seed) {
+        return sk.clone();
+    }
     let (_pk, sk) = derive_keypair(seed);
+    let sk = std::sync::Arc::new(sk);
+    cache.lock().unwrap().insert(*seed, sk.clone());
+    sk
+}
+
+pub fn sign_message(seed: &[u8; 32], msg: &[u8]) -> Vec<u8> {
+    let sk = secret_key_for_seed(seed);
     let mut mu = [0u8; 64];
     shake256_parts(&[&sk.tr, &[0u8, 0u8], msg], &mut mu);
     let rnd = [0u8; 32];

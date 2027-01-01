@@ -2062,6 +2062,13 @@ pub(crate) fn browser_profile_for_fingerprint(
         "helloios_13" => Some(BrowserClientHello::Ios13),
         "helloios_12_1" => Some(BrowserClientHello::Ios12_1),
         "helloios_11_1" => Some(BrowserClientHello::Ios11_1),
+        // Edge is Chromium-based, so the Chrome hello is faithful. Firefox has no
+        // dedicated rustls template; fall back to Chrome rather than silently
+        // sending a detectable rustls-default hello (also covers "random").
+        "edge" | "firefox" => Some(BrowserClientHello::Chrome155),
+        _ if fp.starts_with("helloedge_") || fp.starts_with("hellofirefox_") => {
+            Some(BrowserClientHello::Chrome155)
+        }
         _ => None,
     }
 }
@@ -2747,7 +2754,9 @@ pub async fn accept_inbound(
                     }
                 }
             }
-            if connection != "upgrade" || upgrade != "websocket" {
+            if !http_header_has_token(&connection, "upgrade")
+                || !http_header_has_token(&upgrade, "websocket")
+            {
                 return Err("httpupgrade: unrecognized request headers".to_string());
             }
             if !settings.host.is_empty() {
@@ -2882,6 +2891,10 @@ fn httpupgrade_accept_key(key: &str) -> String {
     hasher.update(key.as_bytes());
     hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+}
+
+fn http_header_has_token(header: &str, token: &str) -> bool {
+    header.split(',').any(|t| t.trim().eq_ignore_ascii_case(token))
 }
 
 pub(crate) async fn apply_tls_client(
@@ -3050,7 +3063,10 @@ pub async fn connect_outbound(
                     }
                 }
             }
-            if !status_ok || resp_connection != "upgrade" || resp_upgrade != "websocket" {
+            if !status_ok
+                || !http_header_has_token(&resp_connection, "upgrade")
+                || !http_header_has_token(&resp_upgrade, "websocket")
+            {
                 let _ = stream.shutdown().await;
                 return Err(format!("httpupgrade bad response: {status_line}"));
             }
@@ -3123,7 +3139,7 @@ fn grpc_extract_hunk(msg: &[u8]) -> Result<Vec<u8>, String> {
                 let (len, ni) = read_varint_slice(msg, i)?;
                 i = ni;
                 let len = len as usize;
-                if i + len > msg.len() {
+                if len > msg.len() - i {
                     return Err("truncated hunk field".to_string());
                 }
                 if field == 1 {
@@ -3275,7 +3291,7 @@ impl AsyncRead for GrpcHunkStream {
                 let raw_msg: Vec<u8> = this.frame_buf[5..5 + len].to_vec();
                 this.frame_buf.drain(..5 + len);
                 let msg = if compressed {
-                    match crate::gzip::gunzip(&raw_msg) {
+                    match crate::gzip::gunzip_limited(&raw_msg, 64 * 1024 * 1024) {
                         Ok(m) => m,
                         Err(e) => {
                             return std::task::Poll::Ready(Err(std::io::Error::new(
@@ -3339,6 +3355,9 @@ impl AsyncRead for GrpcHunkStream {
             match data_poll {
                 Some(std::task::Poll::Pending) | None => return std::task::Poll::Pending,
                 Some(std::task::Poll::Ready(Some(Ok(chunk)))) => {
+                    if let Some(GrpcRecvState::Ready(recv)) = this.recv.as_mut() {
+                        let _ = recv.flow_control().release_capacity(chunk.len());
+                    }
                     this.frame_buf.extend_from_slice(&chunk);
                     continue;
                 }
@@ -3360,7 +3379,7 @@ impl AsyncRead for GrpcHunkStream {
 impl AsyncWrite for GrpcHunkStream {
     fn poll_write(
         self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
@@ -3370,25 +3389,55 @@ impl AsyncWrite for GrpcHunkStream {
                 "grpc send stream closed",
             )));
         }
-        let mut proto = Vec::with_capacity(buf.len() + 10);
+        if buf.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        let send = match this.send.as_mut() {
+            Some(send) => send,
+            None => {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "grpc send stream missing",
+                )))
+            }
+        };
+        send.reserve_capacity(buf.len() + 16);
+        let mut cap = send.capacity();
+        if cap <= 16 {
+            match send.poll_capacity(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(None) => {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "grpc send stream closed",
+                    )))
+                }
+                std::task::Poll::Ready(Some(Err(e))) => {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        e.to_string(),
+                    )))
+                }
+                std::task::Poll::Ready(Some(Ok(_))) => cap = send.capacity(),
+            }
+        }
+        let take = buf.len().min(cap.saturating_sub(16));
+        if take == 0 {
+            return std::task::Poll::Pending;
+        }
+        let mut proto = Vec::with_capacity(take + 10);
         proto.push(0x0a);
-        push_varint(&mut proto, buf.len() as u64);
-        proto.extend_from_slice(buf);
+        push_varint(&mut proto, take as u64);
+        proto.extend_from_slice(&buf[..take]);
         let mut frame = Vec::with_capacity(5 + proto.len());
         frame.push(0);
         frame.extend_from_slice(&(proto.len() as u32).to_be_bytes());
         frame.extend_from_slice(&proto);
-        match this.send.as_mut() {
-            Some(send) => match send.send_data(bytes::Bytes::from(frame), false) {
-                Ok(()) => std::task::Poll::Ready(Ok(buf.len())),
-                Err(e) => std::task::Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    e.to_string(),
-                ))),
-            },
-            None => std::task::Poll::Ready(Err(std::io::Error::new(
+        match send.send_data(bytes::Bytes::from(frame), false) {
+            Ok(()) => std::task::Poll::Ready(Ok(take)),
+            Err(e) => std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
-                "grpc send stream missing",
+                e.to_string(),
             ))),
         }
     }
@@ -3656,11 +3705,17 @@ pub fn bridge_websocket(ws: WebSocketStream<BoxedStream>) -> BoxedStream {
         while let Some(item) = stream.next().await {
             match item {
                 Ok(Message::Binary(b)) => {
+                    if b.is_empty() {
+                        continue;
+                    }
                     if data_tx.send(b.to_vec()).await.is_err() {
                         break;
                     }
                 }
                 Ok(Message::Text(t)) => {
+                    if t.is_empty() {
+                        continue;
+                    }
                     let bytes = t.as_bytes().to_vec();
                     if data_tx.send(bytes).await.is_err() {
                         break;

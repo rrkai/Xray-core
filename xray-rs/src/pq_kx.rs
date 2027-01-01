@@ -97,7 +97,11 @@ impl ActiveKeyExchange for ActiveX25519MlKem768 {
         }
         let mut peer = [0u8; X25519_LEN];
         peer.copy_from_slice(peer_public_key);
-        Some(crate::x25519::shared_secret(&self.x_priv, &peer).to_vec())
+        let secret = crate::x25519::shared_secret(&self.x_priv, &peer);
+        if secret.iter().all(|&b| b == 0) {
+            return None;
+        }
+        Some(secret.to_vec())
     }
 
     fn group(&self) -> NamedGroup {
@@ -167,7 +171,11 @@ impl ActiveKeyExchange for ActiveX25519Only {
         }
         let mut peer = [0u8; X25519_LEN];
         peer.copy_from_slice(peer_public_key);
-        Some(crate::x25519::shared_secret(&self.x_priv, &peer).to_vec())
+        let secret = crate::x25519::shared_secret(&self.x_priv, &peer);
+        if secret.iter().all(|&b| b == 0) {
+            return None;
+        }
+        Some(secret.to_vec())
     }
 
     fn pub_key(&self) -> &[u8] {

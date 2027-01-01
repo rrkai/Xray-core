@@ -605,7 +605,14 @@ impl App {
         self.policy.register_inbound(&self.stats, &spec.tag);
         let raw = raw.or_else(|| crate::config_proto::inbound_spec_to_handler(&spec).ok());
         let handles = start_inbound(self, Arc::new(spec.clone())).await?;
-        self.inbounds.write().unwrap().insert(
+        let mut inbounds = self.inbounds.write().unwrap();
+        if inbounds.contains_key(&spec.tag) {
+            for h in handles {
+                h.abort();
+            }
+            return Err(format!("inbound tag {} already exists", spec.tag));
+        }
+        inbounds.insert(
             spec.tag.clone(),
             InboundEntry {
                 spec: Arc::new(spec),
@@ -627,6 +634,8 @@ impl App {
         for h in entry.handles {
             h.abort();
         }
+        self.stats
+            .remove_counters_with_prefix(&format!("inbound>>>{tag}>>>"));
         Ok(())
     }
 
@@ -671,6 +680,9 @@ impl App {
         if let Some(h) = self.reverse_bridge_handles.write().unwrap().remove(tag) {
             h.abort();
         }
+        self.raw_outbounds.write().unwrap().remove(tag);
+        self.stats
+            .remove_counters_with_prefix(&format!("outbound>>>{tag}>>>"));
         let tags = {
             let mut order = self.outbound_order.write().unwrap();
             order.retain(|t| t != tag);
@@ -761,11 +773,12 @@ impl App {
             return;
         };
         let tag = spec.tag.clone();
-        if self.reverse_bridge_handles.read().unwrap().contains_key(&tag) {
+        let mut handles = self.reverse_bridge_handles.write().unwrap();
+        if handles.contains_key(&tag) {
             return;
         }
         let handle = crate::reverse::spawn_bridge(self.clone(), reverse.tag.clone(), cfg.clone(), spec.clone());
-        self.reverse_bridge_handles.write().unwrap().insert(tag, handle);
+        handles.insert(tag, handle);
     }
 
     pub fn user_level(&self, inbound_tag: &str, email: &str) -> u32 {
@@ -827,13 +840,13 @@ impl App {
             .map(|email| self.user_level(inbound_tag, email));
         let level = route_level.unwrap_or(0);
         let online_policy = self.policy.user_policy(level);
-        let online_map = user
+        let _online_guard = user
             .as_ref()
             .filter(|email| !email.is_empty() && online_policy.user_online)
-            .map(|email| self.stats.online_map(&format!("user>>>{email}>>>online")));
-        if let Some(map) = &online_map {
-            map.add_ip(&src_ip.to_string());
-        }
+            .map(|email| {
+                let map = self.stats.online_map(&format!("user>>>{email}>>>online"));
+                crate::stats::OnlineIpGuard::new(map, src_ip.to_string())
+            });
         let existing_id = ACTIVE_CONN_ID.try_with(|id| *id).ok();
         let (conn_id, local_guard, cancel) = match existing_id {
             Some(id) => (id, None, self.connection_cancel(id)),
@@ -878,9 +891,6 @@ impl App {
             .await
         };
         drop(local_guard);
-        if let Some(map) = &online_map {
-            map.remove_ip(&src_ip.to_string());
-        }
         if let Err(err) = result {
             crate::log_debug!("inbound {} connection from {} ended: {}", inbound_tag, src, err);
         }
@@ -1255,7 +1265,7 @@ async fn relay_plain(
                             Poll::Pending => break,
                         }
                     }
-                    if !c_eof && dir.bytes < SPLICE_CHUNK {
+                    if !c_eof && dir.bytes == 0 {
                         let sample = {
                             let tcp = match splice_read_source(&*client) {
                                 Some(tcp) => tcp,
@@ -1411,7 +1421,7 @@ async fn relay_plain(
                             Poll::Pending => break,
                         }
                     }
-                    if !s_eof && dir.bytes < SPLICE_CHUNK {
+                    if !s_eof && dir.bytes == 0 {
                         let sample = {
                             let tcp = match plain_tcp(&*server) {
                                 Some(tcp) => tcp,

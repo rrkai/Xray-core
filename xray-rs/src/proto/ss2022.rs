@@ -454,7 +454,7 @@ impl Dec {
                         return Err("invalid shadowsocks 2022 response timestamp".to_string());
                     }
                     let rs = &pt[9..9 + self.klen];
-                    if rs > self.request_salt.as_slice() {
+                    if rs != self.request_salt.as_slice() {
                         return Err("invalid shadowsocks 2022 request salt echo".to_string());
                     }
                     let len = u16::from_be_bytes([pt[9 + self.klen], pt[10 + self.klen]]) as usize;
