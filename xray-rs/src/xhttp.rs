@@ -25,9 +25,68 @@ fn rand_range(from: usize, to: usize) -> usize {
     rand::thread_rng().gen_range(from..=to)
 }
 
+const HP_BITS: [u8; 256] = [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
+    28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+    5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
+    6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
+    21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
+    19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+    26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+];
+
+fn huffman_bits_len(bytes: &[u8]) -> usize {
+    let mut bits = 0usize;
+    for b in bytes {
+        bits += HP_BITS[*b as usize] as usize;
+    }
+    (bits + 7) / 8
+}
+
+fn generate_tokenish_padding(target: usize) -> String {
+    const CHARSET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut n = ((target as f64) / 0.8).ceil() as usize;
+    if n < 1 {
+        n = 1;
+    }
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    let mut buf: Vec<u8> = (0..n).map(|_| CHARSET[rng.gen_range(0..62)]).collect();
+    let mut adjust = b'X';
+    for _ in 0..150 {
+        let cur = huffman_bits_len(&buf) as isize;
+        let diff = cur - target as isize;
+        if diff.abs() <= 2 {
+            return String::from_utf8(buf).unwrap_or_else(|_| "X".repeat(target.max(1)));
+        }
+        if diff < 0 {
+            buf.push(adjust);
+            adjust = if adjust == b'X' { b'Z' } else { b'X' };
+        } else if buf.len() > 1 {
+            buf.pop();
+        } else {
+            break;
+        }
+    }
+    String::from_utf8(buf).unwrap_or_else(|_| "X".repeat(target.max(1)))
+}
+
 fn random_padding(cfg: &XhttpSettings) -> String {
     let (a, b) = cfg.padding_range();
-    "X".repeat(rand_range(a, b))
+    let target = rand_range(a, b);
+    if cfg.x_padding_method == "tokenish" {
+        return generate_tokenish_padding(target);
+    }
+    "X".repeat(target)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -117,21 +176,65 @@ enum BodyFraming {
 }
 
 fn body_framing(head: &H1RequestHead) -> Result<BodyFraming, String> {
-    if let Some(te) = head.header("transfer-encoding") {
-        if te.to_ascii_lowercase().contains("chunked") {
+    let cls = head.headers_values("content-length");
+    let has_te = head
+        .headers_values("transfer-encoding")
+        .iter()
+        .any(|v| !v.trim().is_empty());
+    if has_te && !cls.is_empty() {
+        return Err("Content-Length and Transfer-Encoding both present".to_string());
+    }
+    if has_te {
+        let te = head.header("transfer-encoding").unwrap_or("").to_ascii_lowercase();
+        if te.contains("chunked") {
             return Ok(BodyFraming::Chunked);
         }
+        return Err("unsupported Transfer-Encoding".to_string());
     }
-    if let Some(cl) = head.header("content-length") {
-        let n = cl
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| format!("invalid content-length {cl}"))?;
-        if n > 0 {
-            return Ok(BodyFraming::Length(n));
+    if !cls.is_empty() {
+        let mut parsed: Option<u64> = None;
+        for raw in cls {
+            for part in raw.split(',') {
+                let p = part.trim();
+                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("invalid content-length".to_string());
+                }
+                let n = p.parse::<u64>().map_err(|_| "invalid content-length".to_string())?;
+                if parsed.is_some_and(|prev| prev != n) {
+                    return Err("conflicting Content-Length values".to_string());
+                }
+                parsed = Some(n);
+            }
+        }
+        if let Some(n) = parsed {
+            if n > 0 {
+                return Ok(BodyFraming::Length(n));
+            }
         }
     }
     Ok(BodyFraming::None)
+}
+
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    br: &mut R,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let limit = max_len.saturating_add(1) as u64;
+    let mut line = Vec::with_capacity(128);
+    let n = {
+        let mut limited = (&mut *br).take(limit);
+        limited
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|e| format!("failed to read line: {e}"))?
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+    if !line.ends_with(b"\n") && line.len() >= limit as usize {
+        return Err("http line too long".to_string());
+    }
+    Ok(Some(line))
 }
 
 async fn read_h1_head<R: AsyncBufRead + Unpin>(
@@ -142,24 +245,28 @@ async fn read_h1_head<R: AsyncBufRead + Unpin>(
     let mut request_line: Option<String> = None;
     let mut headers = Vec::new();
     loop {
-        let mut line = Vec::new();
-        let n = br
-            .read_until(b'\n', &mut line)
-            .await
-            .map_err(|e| format!("failed to read http line: {e}"))?;
-        if n == 0 {
+        let Some(raw_line) = read_line_bounded(br, max_header_bytes.min(8192)).await? else {
             return if request_line.is_none() {
                 Ok(None)
             } else {
                 Err("unexpected eof reading http head".to_string())
             };
+        };
+        if raw_line.last() == Some(&b'\n')
+            && (raw_line.len() < 2 || raw_line[raw_line.len() - 2] != b'\r')
+        {
+            return Err("bare LF in http line".to_string());
         }
-        total += n;
+        total += raw_line.len();
         if total > max_header_bytes {
             return Err("http head too large".to_string());
         }
+        let mut line = raw_line;
         while line.last() == Some(&b'\n') || line.last() == Some(&b'\r') {
             line.pop();
+        }
+        if line.contains(&b'\r') || line.contains(&b'\n') {
+            return Err("control line ending in http header".to_string());
         }
         if request_line.is_none() {
             if line.is_empty() {
@@ -232,15 +339,11 @@ fn split_target(target: &str) -> (String, String) {
 }
 
 async fn consume_line<R: AsyncBufRead + Unpin>(br: &mut R) -> Result<(), String> {
-    let mut line = Vec::new();
-    let n = br
-        .read_until(b'\n', &mut line)
-        .await
-        .map_err(|e| format!("failed to read chunk line: {e}"))?;
-    if n == 0 {
-        return Err("unexpected eof".to_string());
+    match read_line_bounded(br, 64).await? {
+        Some(l) if l == b"\r\n" => Ok(()),
+        Some(_) => Err("invalid chunk trailing CRLF".to_string()),
+        None => Err("unexpected eof".to_string()),
     }
-    Ok(())
 }
 
 async fn read_body_all<R: AsyncBufRead + Unpin>(
@@ -329,23 +432,38 @@ async fn read_body_all<R: AsyncBufRead + Unpin>(
     }
 }
 
+#[derive(Clone)]
+enum UploadTx {
+    Bounded(mpsc::Sender<Vec<u8>>),
+    Unbounded(mpsc::UnboundedSender<Vec<u8>>),
+}
+
+impl UploadTx {
+    async fn send(&self, d: Vec<u8>) -> Result<(), ()> {
+        match self {
+            UploadTx::Bounded(tx) => tx.send(d).await.map_err(|_| ()),
+            UploadTx::Unbounded(tx) => tx.send(d).map_err(|_| ()),
+        }
+    }
+}
+
 async fn forward_body<R: AsyncBufRead + Unpin>(
     br: &mut R,
     framing: BodyFraming,
-    tx: &mpsc::Sender<Vec<u8>>,
+    tx: &UploadTx,
 ) -> Result<(), String> {
     match framing {
         BodyFraming::None => Ok(()),
         BodyFraming::Length(mut rem) => {
             let mut tmp = [0u8; 16384];
             while rem > 0 {
-                let want = std::cmp::min(rem as usize, tmp.len());
+                let want = std::cmp::min(rem.min(tmp.len() as u64) as usize, tmp.len());
                 let n = br
                     .read(&mut tmp[..want])
                     .await
                     .map_err(|e| format!("failed to read body: {e}"))?;
                 if n == 0 {
-                    break;
+                    return Err("unexpected eof in http body".to_string());
                 }
                 rem -= n as u64;
                 if tx.send(tmp[..n].to_vec()).await.is_err() {
@@ -355,13 +473,11 @@ async fn forward_body<R: AsyncBufRead + Unpin>(
             Ok(())
         }
         BodyFraming::Chunked => loop {
-            let mut line = Vec::new();
-            let n = br
-                .read_until(b'\n', &mut line)
-                .await
-                .map_err(|e| format!("failed to read chunk size: {e}"))?;
-            if n == 0 {
-                return Ok(());
+            let Some(line) = read_line_bounded(br, 8192).await? else {
+                return Err("unexpected eof reading chunk size".to_string());
+            };
+            if !line.ends_with(b"\r\n") {
+                return Err("chunk size line without CRLF".to_string());
             }
             let s = String::from_utf8_lossy(&line);
             let hex = s.trim().split(';').next().unwrap_or("").trim();
@@ -371,20 +487,17 @@ async fn forward_body<R: AsyncBufRead + Unpin>(
             };
             if size == 0 {
                 loop {
-                    let mut t = Vec::new();
-                    let n = br
-                        .read_until(b'\n', &mut t)
-                        .await
-                        .map_err(|e| format!("failed to read trailer: {e}"))?;
-                    if n == 0 {
-                        break;
-                    }
-                    let ts = String::from_utf8_lossy(&t);
-                    if ts.trim().is_empty() {
+                    let Some(t) = read_line_bounded(br, 8192).await? else {
+                        return Err("unexpected eof in trailers".to_string());
+                    };
+                    if t == b"\r\n" || t == b"\n" {
                         break;
                     }
                 }
                 return Ok(());
+            }
+            if size > 64 * 1024 * 1024 {
+                return Err("chunk too large".to_string());
             }
             let mut rem = size;
             let mut tmp = [0u8; 16384];
@@ -395,14 +508,14 @@ async fn forward_body<R: AsyncBufRead + Unpin>(
                     .await
                     .map_err(|e| format!("failed to read chunk: {e}"))?;
                 if n == 0 {
-                    return Ok(());
+                    return Err("unexpected eof in chunk".to_string());
                 }
                 rem -= n as u64;
                 if tx.send(tmp[..n].to_vec()).await.is_err() {
                     return Ok(());
                 }
             }
-            let _ = consume_line(br).await;
+            consume_line(br).await?;
         },
     }
 }
@@ -504,44 +617,92 @@ impl AsyncRead for ChannelReader {
     }
 }
 
+type PermitFutOut = Result<mpsc::OwnedPermit<Vec<u8>>, mpsc::error::SendError<()>>;
+type PermitFut = std::pin::Pin<Box<dyn Future<Output = PermitFutOut> + Send>>;
+
 struct ChannelWriter {
-    tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    tx: Option<mpsc::Sender<Vec<u8>>>,
+    pending: Vec<u8>,
+    permit_fut: Option<PermitFut>,
 }
 
 impl ChannelWriter {
-    fn new(tx: mpsc::UnboundedSender<Vec<u8>>) -> Self {
-        Self { tx: Some(tx) }
+    fn new(tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            tx: Some(tx),
+            pending: Vec::new(),
+            permit_fut: None,
+        }
     }
-}
 
-impl AsyncWrite for ChannelWriter {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match &self.tx {
-            Some(tx) => {
-                if tx.send(buf.to_vec()).is_err() {
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        loop {
+            if self.pending.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            if self.permit_fut.is_none() {
+                let Some(tx) = self.tx.as_ref().cloned() else {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "xhttp writer closed",
+                    )));
+                };
+                self.permit_fut = Some(Box::pin(tx.reserve_owned()));
+            }
+            let fut = self.permit_fut.as_mut().unwrap();
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(permit)) => {
+                    self.permit_fut = None;
+                    let data = std::mem::take(&mut self.pending);
+                    permit.send(data);
+                }
+                Poll::Ready(Err(_)) => {
+                    self.permit_fut = None;
                     return Poll::Ready(Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         "xhttp writer closed",
                     )));
                 }
-                Poll::Ready(Ok(buf.len()))
             }
-            None => Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "xhttp writer closed",
-            ))),
         }
     }
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
+}
+
+impl AsyncWrite for ChannelWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.poll_drain(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let take = buf.len().min(65536);
+        self.pending.extend_from_slice(&buf[..take]);
+        let _ = self.poll_drain(cx);
+        Poll::Ready(Ok(take))
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.tx.take();
-        Poll::Ready(Ok(()))
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.poll_drain(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.poll_drain(cx) {
+            Poll::Ready(Ok(())) => {
+                self.tx.take();
+                self.permit_fut = None;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -699,15 +860,60 @@ impl AsyncWrite for TunnelStream {
 struct UploadQueueState {
     next_seq: u64,
     pending: BTreeMap<u64, Vec<u8>>,
+    pending_bytes: usize,
+}
+
+const MAX_UPLOAD_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+struct QueuedChannelReader {
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    cur: Vec<u8>,
+    pos: usize,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AsyncRead for QueuedChannelReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            if self.pos < self.cur.len() {
+                let n = out.remaining().min(self.cur.len() - self.pos);
+                out.put_slice(&self.cur[self.pos..self.pos + n]);
+                self.pos += n;
+                if self.pos >= self.cur.len() {
+                    self.cur.clear();
+                    self.pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            match Pin::new(&mut self.rx).poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(d)) => {
+                    self.queued.fetch_sub(d.len(), std::sync::atomic::Ordering::Relaxed);
+                    if d.is_empty() {
+                        continue;
+                    }
+                    self.cur = d;
+                    self.pos = 0;
+                }
+            }
+        }
+    }
 }
 
 pub struct XhttpSession {
     #[allow(dead_code)]
     id: String,
     created: Instant,
-    upload_tx: mpsc::Sender<Vec<u8>>,
-    upload_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
+    upload_tx: mpsc::UnboundedSender<Vec<u8>>,
+    upload_rx: Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
     queue: tokio::sync::Mutex<UploadQueueState>,
+    queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    stream_up_active: AtomicBool,
     down_app: Mutex<Option<tokio::io::DuplexStream>>,
     down_http: Mutex<Option<tokio::io::DuplexStream>>,
     started: AtomicBool,
@@ -716,7 +922,7 @@ pub struct XhttpSession {
 
 impl XhttpSession {
     fn new(id: String) -> Arc<Self> {
-        let (upload_tx, upload_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (upload_tx, upload_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (down_app, down_http) = tokio::io::duplex(64 * 1024);
         Arc::new(Self {
             id,
@@ -726,7 +932,10 @@ impl XhttpSession {
             queue: tokio::sync::Mutex::new(UploadQueueState {
                 next_seq: 0,
                 pending: BTreeMap::new(),
+                pending_bytes: 0,
             }),
+            queued_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            stream_up_active: AtomicBool::new(false),
             down_app: Mutex::new(Some(down_app)),
             down_http: Mutex::new(Some(down_http)),
             started: AtomicBool::new(false),
@@ -734,16 +943,22 @@ impl XhttpSession {
         })
     }
 
-    async fn push_packet(&self, seq: u64, payload: Vec<u8>) {
+    async fn push_packet(&self, seq: u64, payload: Vec<u8>, max_reorder: usize) -> Result<(), &'static str> {
         let mut q = self.queue.lock().await;
         if seq < q.next_seq {
-            return;
+            return Ok(());
+        }
+        let queued = self.queued_bytes.load(Ordering::Relaxed);
+        if q.pending_bytes.saturating_add(queued).saturating_add(payload.len()) > MAX_UPLOAD_BUFFER_BYTES {
+            return Err("queue full");
         }
         if seq > q.next_seq {
-            if q.pending.len() < 4096 {
-                q.pending.insert(seq, payload);
+            if q.pending.len() >= max_reorder {
+                return Err("reorder buffer full");
             }
-            return;
+            q.pending_bytes += payload.len();
+            q.pending.insert(seq, payload);
+            return Ok(());
         }
         let mut to_send = vec![payload];
         q.next_seq += 1;
@@ -751,23 +966,28 @@ impl XhttpSession {
             let next = q.next_seq;
             match q.pending.remove(&next) {
                 Some(p) => {
+                    q.pending_bytes = q.pending_bytes.saturating_sub(p.len());
                     to_send.push(p);
                     q.next_seq += 1;
                 }
                 None => break,
             }
         }
+        let total: usize = to_send.iter().map(|p| p.len()).sum();
+        self.queued_bytes.fetch_add(total, Ordering::Relaxed);
         for p in to_send {
-            if self.upload_tx.send(p).await.is_err() {
-                break;
+            if self.upload_tx.send(p).is_err() {
+                return Err("session closed");
             }
         }
+        Ok(())
     }
 }
 
 pub struct XhttpHub {
     pub cfg: XhttpSettings,
     sessions: Mutex<HashMap<String, Arc<XhttpSession>>>,
+    last_sweep: Mutex<Instant>,
 }
 
 struct SessionGuard {
@@ -787,10 +1007,18 @@ impl XhttpHub {
         Self {
             cfg,
             sessions: Mutex::new(HashMap::new()),
+            last_sweep: Mutex::new(Instant::now() - Duration::from_secs(10)),
         }
     }
 
     fn sweep(&self) {
+        {
+            let mut ls = self.last_sweep.lock().unwrap();
+            if ls.elapsed() < Duration::from_secs(1) {
+                return;
+            }
+            *ls = Instant::now();
+        }
         let now = Instant::now();
         let mut map = self.sessions.lock().unwrap();
         map.retain(|_, s| {
@@ -798,15 +1026,18 @@ impl XhttpHub {
         });
     }
 
-    fn get_or_create(&self, id: &str) -> Arc<XhttpSession> {
+    fn get_or_create(&self, id: &str) -> Option<Arc<XhttpSession>> {
         self.sweep();
         let mut map = self.sessions.lock().unwrap();
         if let Some(s) = map.get(id) {
-            return s.clone();
+            return Some(s.clone());
+        }
+        if map.len() >= 10000 {
+            return None;
         }
         let s = XhttpSession::new(id.to_string());
         map.insert(id.to_string(), s.clone());
-        s
+        Some(s)
     }
 
     fn remove(&self, id: &str, session: &Arc<XhttpSession>) {
@@ -888,6 +1119,12 @@ fn padding_valid(cfg: &XhttpSettings, value: Option<&str>) -> bool {
         return false;
     }
     let (a, b) = cfg.padding_range();
+    if cfg.x_padding_method == "tokenish" {
+        let n = huffman_bits_len(v.as_bytes()) as i64;
+        let f = (a as i64 - 2).max(0);
+        let t = b as i64 + 2;
+        return n >= f && n <= t;
+    }
     let n = v.len();
     n >= a && n <= b
 }
@@ -1067,7 +1304,8 @@ fn spawn_h1_body_reader(br: BufReader<tokio::io::ReadHalf<BoxedStream>>, framing
     let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
     tokio::spawn(async move {
         let mut br = br;
-        let _ = forward_body(&mut br, framing, &tx).await;
+        let txw = UploadTx::Bounded(tx);
+        let _ = forward_body(&mut br, framing, &txw).await;
     });
     ChannelReader::new(rx)
 }
@@ -1262,13 +1500,28 @@ async fn handle_h1_connection(
                     }
                     continue;
                 }
-                let session = hub.get_or_create(&session_id);
+                let Some(session) = hub.get_or_create(&session_id) else {
+                    write_h1_response(&mut wh, 429, &base_response_headers(&cfg, origin.as_deref()), false, &[]).await?;
+                    return Ok(());
+                };
+                if session.stream_up_active.swap(true, Ordering::SeqCst) {
+                    write_h1_response(&mut wh, 409, &base_response_headers(&cfg, origin.as_deref()), false, &[]).await?;
+                    return Ok(());
+                }
                 let framing = body_framing(&head)?;
-                let tx = session.upload_tx.clone();
+                let tx = UploadTx::Unbounded(session.upload_tx.clone());
+                let mut hs = base_response_headers(&cfg, origin.as_deref());
+                hs.push(("X-Accel-Buffering".to_string(), "no".to_string()));
+                hs.push(("Cache-Control".to_string(), "no-store".to_string()));
+                write_h1_stream_head(&mut wh, &hs).await?;
                 let _ = forward_body(&mut br, framing, &tx).await;
                 drop(tx);
-                let hs = base_response_headers(&cfg, origin.as_deref());
-                write_h1_response(&mut wh, 200, &hs, false, &[]).await?;
+                wh.write_all(b"0\r\n\r\n")
+                    .await
+                    .map_err(|e| format!("failed writing stream-up trailer: {e}"))?;
+                wh.flush()
+                    .await
+                    .map_err(|e| format!("failed flushing stream-up response: {e}"))?;
                 return Ok(());
             }
             if mode != "auto" && mode != "packet-up" {
@@ -1294,8 +1547,14 @@ async fn handle_h1_connection(
                     return Ok(());
                 }
             };
-            let session = hub.get_or_create(&session_id);
-            session.push_packet(seq_num, payload).await;
+            let Some(session) = hub.get_or_create(&session_id) else {
+                write_h1_response(&mut wh, 429, &base_response_headers(&cfg, origin.as_deref()), false, &[]).await?;
+                return Ok(());
+            };
+            if session.push_packet(seq_num, payload, cfg.max_buffered_posts().saturating_mul(2).max(32)).await.is_err() {
+                write_h1_response(&mut wh, 409, &base_response_headers(&cfg, origin.as_deref()), false, &[]).await?;
+                return Ok(());
+            }
             let hs = base_response_headers(&cfg, origin.as_deref());
             write_h1_response(&mut wh, 200, &hs, keep_alive, &[]).await?;
             if !keep_alive {
@@ -1309,7 +1568,7 @@ async fn handle_h1_connection(
                 let hs = stream_response_headers(&cfg, origin.as_deref());
                 write_h1_stream_head(&mut wh, &hs).await?;
                 let rd = spawn_h1_body_reader(br, framing);
-                let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
                 let writer_task = tokio::spawn(async move {
                     let mut cw = ChunkedWriter::new(wh);
                     while let Some(chunk) = rx.recv().await {
@@ -1337,7 +1596,10 @@ async fn handle_h1_connection(
                 let _ = writer_task.await;
                 return Ok(());
             }
-            let session = hub.get_or_create(&session_id);
+            let Some(session) = hub.get_or_create(&session_id) else {
+                write_h1_response(&mut wh, 429, &base_response_headers(&cfg, origin.as_deref()), false, &[]).await?;
+                return Ok(());
+            };
             let http_side_opt = { let mut g = session.down_http.lock().unwrap(); g.take() };
             let http_side = match http_side_opt {
                 Some(v) => v,
@@ -1351,7 +1613,7 @@ async fn handle_h1_connection(
                 let wr = session.down_app.lock().unwrap().take();
                 if let (Some(rx), Some(wr)) = (rx, wr) {
                     let stream = TunnelStream {
-                        rd: Box::new(ChannelReader::new(rx)),
+                        rd: Box::new(QueuedChannelReader { rx, cur: Vec::new(), pos: 0, queued: session.queued_bytes.clone() }),
                         wr: Box::new(wr),
                     };
                     let app2 = app.clone();
@@ -1590,7 +1852,7 @@ fn h2_response(status: u16, headers: &[(String, String)]) -> http::Response<()> 
 
 async fn forward_h2_body_to_tx(
     mut recv: h2::RecvStream,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: &UploadTx,
 ) -> Result<(), String> {
     loop {
         match std::future::poll_fn(|cx| recv.poll_data(cx)).await {
@@ -1611,7 +1873,7 @@ async fn forward_h2_body_to_tx(
 fn spawn_h2_body_reader(recv: h2::RecvStream) -> ChannelReader {
     let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
     tokio::spawn(async move {
-        let _ = forward_h2_body_to_tx(recv, tx).await;
+        let _ = forward_h2_body_to_tx(recv, &UploadTx::Bounded(tx)).await;
     });
     ChannelReader::new(rx)
 }
@@ -1690,11 +1952,26 @@ async fn handle_h2_request(
                 let _ = respond.send_response(h2_response(400, &base_response_headers(&cfg, origin.as_deref())), true);
                 return;
             }
-            let session = hub.get_or_create(&session_id);
-            let tx = session.upload_tx.clone();
-            let _ = forward_h2_body_to_tx(recv, tx).await;
-            let hs = base_response_headers(&cfg, origin.as_deref());
-            let _ = respond.send_response(h2_response(200, &hs), true);
+            let Some(session) = hub.get_or_create(&session_id) else {
+                let _ = respond.send_response(h2_response(429, &base_response_headers(&cfg, origin.as_deref())), true);
+                return;
+            };
+            if session.stream_up_active.swap(true, Ordering::SeqCst) {
+                let _ = respond.send_response(h2_response(409, &base_response_headers(&cfg, origin.as_deref())), true);
+                return;
+            }
+            let tx = UploadTx::Unbounded(session.upload_tx.clone());
+            let mut hs = base_response_headers(&cfg, origin.as_deref());
+            hs.push(("x-accel-buffering".to_string(), "no".to_string()));
+            hs.push(("cache-control".to_string(), "no-store".to_string()));
+            match respond.send_response(h2_response(200, &hs), false) {
+                Ok(mut resp_send) => {
+                    let _ = forward_h2_body_to_tx(recv, &tx).await;
+                    drop(tx);
+                    let _ = resp_send.send_data(Bytes::new(), true);
+                }
+                Err(_) => return,
+            }
             return;
         }
         if mode != "auto" && mode != "packet-up" {
@@ -1717,8 +1994,14 @@ async fn handle_h2_request(
                 return;
             }
         };
-        let session = hub.get_or_create(&session_id);
-        session.push_packet(seq_num, payload).await;
+        let Some(session) = hub.get_or_create(&session_id) else {
+            let _ = respond.send_response(h2_response(429, &base_response_headers(&cfg, origin.as_deref())), true);
+            return;
+        };
+        if session.push_packet(seq_num, payload, cfg.max_buffered_posts().saturating_mul(2).max(32)).await.is_err() {
+            let _ = respond.send_response(h2_response(409, &base_response_headers(&cfg, origin.as_deref())), true);
+            return;
+        }
         let hs = base_response_headers(&cfg, origin.as_deref());
         let _ = respond.send_response(h2_response(200, &hs), true);
         return;
@@ -1731,7 +2014,7 @@ async fn handle_h2_request(
                 Err(_) => return,
             };
             let rd = spawn_h2_body_reader(recv);
-            let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
             let app2 = app.clone();
             let spec2 = spec.clone();
             let writer_task = tokio::spawn(async move {
@@ -1760,7 +2043,10 @@ async fn handle_h2_request(
             let _ = writer_task.await;
             return;
         }
-        let session = hub.get_or_create(&session_id);
+        let Some(session) = hub.get_or_create(&session_id) else {
+            let _ = respond.send_response(h2_response(429, &base_response_headers(&cfg, origin.as_deref())), true);
+            return;
+        };
         let http_side_opt = { let mut g = session.down_http.lock().unwrap(); g.take() };
         let http_side = match http_side_opt {
             Some(v) => v,
@@ -1774,7 +2060,7 @@ async fn handle_h2_request(
             let wr = session.down_app.lock().unwrap().take();
             if let (Some(rx), Some(wr)) = (rx, wr) {
                 let stream = TunnelStream {
-                    rd: Box::new(ChannelReader::new(rx)),
+                    rd: Box::new(QueuedChannelReader { rx, cur: Vec::new(), pos: 0, queued: session.queued_bytes.clone() }),
                     wr: Box::new(wr),
                 };
                 let app2 = app.clone();
@@ -2317,7 +2603,12 @@ async fn open_http_stream(
     tls_spec: &StreamSpec,
     env: &crate::outbound::DialEnv,
 ) -> Result<BoxedStream, String> {
-    crate::outbound::connect_server(server, tls_spec, env).await
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::outbound::connect_server(server, tls_spec, env),
+    )
+    .await
+    .map_err(|_| "xhttp connect timeout".to_string())?
 }
 
 #[derive(Clone)]
@@ -2336,8 +2627,9 @@ enum ClientBackend {
 async fn read_h1_status<R: AsyncBufRead + Unpin>(
     br: &mut R,
 ) -> Result<(u16, H1RequestHead, BodyFraming), String> {
-    let head = read_h1_head(br, 65536)
-        .await?
+    let head = tokio::time::timeout(Duration::from_secs(15), read_h1_head(br, 65536))
+        .await
+        .map_err(|_| "http response head read timeout".to_string())??
         .ok_or_else(|| "eof reading http response head".to_string())?;
     let status = head
         .method
@@ -2381,7 +2673,8 @@ async fn open_h1_get_reader(
             let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
             tokio::spawn(async move {
                 let mut br = br;
-                let _ = forward_body(&mut br, framing, &tx).await;
+                let txw = UploadTx::Bounded(tx);
+                let _ = forward_body(&mut br, framing, &txw).await;
             });
             Ok(Box::new(ChannelReader::new(rx)))
         }
@@ -2864,10 +3157,14 @@ impl XmuxManager {
     ) -> Result<XmuxClient, String> {
         let http2 = http_version_is_h2(spec)?;
         let tls_spec = adjusted_http_spec(spec, http2);
-        let stream = open_http_stream(server, &tls_spec, env).await?;
-        let (send, conn) = h2::client::handshake(stream)
-            .await
-            .map_err(|e| format!("xhttp h2 client handshake failed: {e}"))?;
+        let (send, conn) = tokio::time::timeout(Duration::from_secs(15), async {
+            let stream = open_http_stream(server, &tls_spec, env).await?;
+            h2::client::handshake(stream)
+                .await
+                .map_err(|e| format!("xhttp h2 client handshake failed: {e}"))
+        })
+        .await
+        .map_err(|_| "xhttp h2 client handshake timeout".to_string())??;
         let closed = Arc::new(AtomicBool::new(false));
         let closed2 = closed.clone();
         tokio::spawn(async move {
@@ -2920,9 +3217,6 @@ impl XmuxManager {
             let send = c.send.clone();
             self.clients.push(c);
             self.clients[idx].left_requests = self.clients[idx].left_requests.saturating_sub(1);
-            if self.clients[idx].left_usage > 0 {
-                self.clients[idx].left_usage -= 1;
-            }
             return Ok((XmuxClientHandle { send }, Arc::new(XmuxGuard::new(running))));
         }
         let mut eligible: Vec<usize> = (0..self.clients.len()).collect();
@@ -2936,9 +3230,6 @@ impl XmuxManager {
             let send = c.send.clone();
             self.clients.push(c);
             self.clients[idx].left_requests = self.clients[idx].left_requests.saturating_sub(1);
-            if self.clients[idx].left_usage > 0 {
-                self.clients[idx].left_usage -= 1;
-            }
             return Ok((XmuxClientHandle { send }, Arc::new(XmuxGuard::new(running))));
         } else {
             let pick = rand_range(0, eligible.len() - 1);
@@ -3023,9 +3314,6 @@ impl H1XmuxManager {
             let slot = c.slot.clone();
             self.clients.push(c);
             self.clients[idx].left_requests = self.clients[idx].left_requests.saturating_sub(1);
-            if self.clients[idx].left_usage > 0 {
-                self.clients[idx].left_usage -= 1;
-            }
             return (slot, Arc::new(XmuxGuard::new(running)));
         }
         let mut eligible: Vec<usize> = (0..self.clients.len()).collect();
@@ -3039,9 +3327,6 @@ impl H1XmuxManager {
             let slot = c.slot.clone();
             self.clients.push(c);
             self.clients[idx].left_requests = self.clients[idx].left_requests.saturating_sub(1);
-            if self.clients[idx].left_usage > 0 {
-                self.clients[idx].left_usage -= 1;
-            }
             return (slot, Arc::new(XmuxGuard::new(running)));
         } else {
             let pick = rand_range(0, eligible.len() - 1);
@@ -3198,9 +3483,10 @@ async fn connect_stream_one(
             let (rtx, rrx) = mpsc::channel::<Vec<u8>>(32);
             tokio::spawn(async move {
                 let mut br = BufReader::new(rh);
+                let rtxw = UploadTx::Bounded(rtx);
                 match read_h1_status(&mut br).await {
                     Ok((200, _, framing)) => {
-                        let _ = forward_body(&mut br, framing, &rtx).await;
+                        let _ = forward_body(&mut br, framing, &rtxw).await;
                     }
                     Ok((status, _, _)) => {
                         crate::log_debug!("xhttp stream-one returned status {}", status);
@@ -3208,7 +3494,7 @@ async fn connect_stream_one(
                     Err(e) => crate::log_debug!("xhttp stream-one read failed: {}", e),
                 }
             });
-            let (wtx, mut wrx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let (wtx, mut wrx) = mpsc::channel::<Vec<u8>>(64);
             tokio::spawn(async move {
                 let mut cw = ChunkedWriter::new(wh);
                 while let Some(chunk) = wrx.recv().await {
@@ -3309,7 +3595,7 @@ async fn connect_packet_up(
     session_id: &str,
     down: BoxedRead,
 ) -> Result<BoxedStream, String> {
-    let (wtx, mut wrx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (wtx, mut wrx) = mpsc::channel::<Vec<u8>>(64);
     let backend2 = backend.clone();
     let cfg2 = cfg.clone();
     let spec2 = spec.clone();
@@ -3321,20 +3607,30 @@ async fn connect_packet_up(
         let max_chunk = cfg2.max_post_bytes().max(1);
         while let Some(data) = wrx.recv().await {
             for chunk in data.chunks(max_chunk) {
-                if let Err(e) = send_h1_packet(
-                    &mut conn,
-                    &backend2,
-                    &cfg2,
-                    &spec2,
-                    &dest2,
-                    &sid2,
-                    seq,
-                    chunk,
-                )
-                .await
-                {
-                    crate::log_debug!("xhttp packet upload failed: {}", e);
-                    return;
+                let mut attempt = 0u32;
+                loop {
+                    match send_h1_packet(
+                        &mut conn,
+                        &backend2,
+                        &cfg2,
+                        &spec2,
+                        &dest2,
+                        &sid2,
+                        seq,
+                        chunk,
+                    )
+                    .await
+                    {
+                        Ok(()) => break,
+                        Err(e) => {
+                            attempt += 1;
+                            if attempt >= 8 {
+                                crate::log_debug!("xhttp packet upload failed: {}", e);
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis((20 * (1u64 << attempt.min(4))).min(300))).await;
+                        }
+                    }
                 }
                 seq += 1;
             }
@@ -3449,5 +3745,44 @@ pub async fn connect_client(
             inner: stream,
             _guards: guards,
         }))
+    }
+}
+
+#[cfg(test)]
+mod xhttp_fix_tests {
+    use super::*;
+
+    #[test]
+    fn hpack_huffman_table_and_tokenish_work() {
+        assert_eq!(huffman_bits_len(b"www.example.com"), 12);
+        assert_eq!(HP_BITS[b'X' as usize], 8);
+        assert_eq!(HP_BITS[b'Z' as usize], 8);
+        for target in [20usize, 100, 500, 1000] {
+            let s = generate_tokenish_padding(target);
+            let l = huffman_bits_len(s.as_bytes()) as isize;
+            assert!((l - target as isize).abs() <= 2, "target={target} got={l}");
+        }
+        let mut xs = XhttpSettings::default();
+        xs.x_padding_bytes = (100, 200);
+        xs.x_padding_method = "tokenish".to_string();
+        xs.finalize();
+        let good = generate_tokenish_padding(150);
+        assert!(padding_valid(&xs, Some(&good)));
+        assert!(!padding_valid(&xs, Some(&"X".repeat(50))));
+        assert!(!padding_valid(&xs, Some("")));
+    }
+
+    #[test]
+    fn body_framing_rejects_smuggling() {
+        let mk = |hs: Vec<(&str, &str)>| H1RequestHead {
+            method: "POST".to_string(),
+            target: "/".to_string(),
+            version: "HTTP/1.1".to_string(),
+            headers: hs.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        };
+        assert!(body_framing(&mk(vec![("Content-Length", "5"), ("Transfer-Encoding", "chunked")])).is_err());
+        assert!(body_framing(&mk(vec![("Content-Length", "5"), ("Content-Length", "7")])).is_err());
+        assert!(body_framing(&mk(vec![("Content-Length", "abc")])).is_err());
+        assert!(matches!(body_framing(&mk(vec![("Content-Length", "5")])).unwrap(), BodyFraming::Length(5)));
     }
 }

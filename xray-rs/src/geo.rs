@@ -20,7 +20,12 @@ impl GeoDomainKind {
         match self {
             GeoDomainKind::Substr(s) => host.contains(s.as_str()),
             GeoDomainKind::Regex(r) => r.is_match(host),
-            GeoDomainKind::Domain(d) => host == d || host.ends_with(&format!(".{d}")),
+            GeoDomainKind::Domain(d) => {
+                host == d.as_str()
+                    || (host.len() > d.len()
+                        && host.as_bytes()[host.len() - d.len() - 1] == b'.'
+                        && host.ends_with(d.as_str()))
+            }
             GeoDomainKind::Full(f) => host == f,
         }
     }

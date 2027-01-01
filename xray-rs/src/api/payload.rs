@@ -137,6 +137,127 @@ pub struct StreamConfigMsg {
     pub address: Option<IpOrDomain>,
     #[prost(uint32, tag = "9")]
     pub port: u32,
+    #[prost(message, optional, tag = "6")]
+    pub socket_settings: Option<SocketConfigMsg>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SocketConfigMsg {
+    #[prost(int32, tag = "1")]
+    pub mark: i32,
+    #[prost(int32, tag = "2")]
+    pub tfo: i32,
+    #[prost(int32, tag = "3")]
+    pub tproxy: i32,
+    #[prost(bool, tag = "7")]
+    pub accept_proxy_protocol: bool,
+    #[prost(int32, tag = "8")]
+    pub domain_strategy: i32,
+    #[prost(string, tag = "9")]
+    pub dialer_proxy: String,
+    #[prost(int32, tag = "10")]
+    pub tcp_keepalive_interval: i32,
+    #[prost(int32, tag = "11")]
+    pub tcp_keepalive_idle: i32,
+    #[prost(string, tag = "12")]
+    pub tcp_congestion: String,
+    #[prost(string, tag = "13")]
+    pub interface: String,
+    #[prost(bool, tag = "14")]
+    pub v6only: bool,
+    #[prost(int32, tag = "15")]
+    pub tcp_window_clamp: i32,
+    #[prost(int32, tag = "16")]
+    pub tcp_user_timeout: i32,
+    #[prost(int32, tag = "17")]
+    pub tcp_max_seg: i32,
+    #[prost(bool, tag = "19")]
+    pub tcp_mptcp: bool,
+    #[prost(string, repeated, tag = "23")]
+    pub trusted_x_forwarded_for: Vec<String>,
+}
+
+impl SocketConfigMsg {
+    pub fn to_sockopt(&self) -> crate::transport::SockoptSettings {
+        let mut so = crate::transport::SockoptSettings::default();
+        if self.mark != 0 {
+            so.mark = Some(self.mark);
+        }
+        so.tcp_fast_open = self.tfo;
+        so.tproxy = match self.tproxy {
+            1 => "tproxy".to_string(),
+            2 => "redirect".to_string(),
+            _ => String::new(),
+        };
+        so.accept_proxy_protocol = self.accept_proxy_protocol;
+        if self.domain_strategy != 0 {
+            so.domain_strategy = Some(map_domain_strategy(self.domain_strategy));
+        }
+        if !self.dialer_proxy.is_empty() {
+            so.dialer_proxy = Some(self.dialer_proxy.clone());
+        }
+        so.tcp_keepalive_interval = if self.tcp_keepalive_interval != 0 {
+            Some(self.tcp_keepalive_interval)
+        } else {
+            None
+        };
+        so.tcp_keepalive_idle = if self.tcp_keepalive_idle != 0 {
+            Some(self.tcp_keepalive_idle)
+        } else {
+            None
+        };
+        if !self.tcp_congestion.is_empty() {
+            so.tcp_congestion = Some(self.tcp_congestion.clone());
+        }
+        if !self.interface.is_empty() {
+            so.interface = Some(self.interface.clone());
+        }
+        so.v6only = self.v6only;
+        so.tcp_window_clamp = if self.tcp_window_clamp != 0 {
+            Some(self.tcp_window_clamp)
+        } else {
+            None
+        };
+        so.tcp_user_timeout = if self.tcp_user_timeout != 0 {
+            Some(self.tcp_user_timeout)
+        } else {
+            None
+        };
+        so.tcp_max_seg = if self.tcp_max_seg != 0 {
+            Some(self.tcp_max_seg)
+        } else {
+            None
+        };
+        so.tcp_mptcp = self.tcp_mptcp;
+        so.trusted_x_forwarded_for = self.trusted_x_forwarded_for.clone();
+        so
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ProxyConfigMsg {
+    #[prost(string, tag = "1")]
+    pub tag: String,
+    #[prost(bool, tag = "2")]
+    pub transport_layer_proxy: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct MultiplexingConfigMsg {
+    #[prost(bool, tag = "1")]
+    pub enabled: bool,
+    #[prost(int32, tag = "2")]
+    pub concurrency: i32,
+    #[prost(int32, tag = "3")]
+    pub xudp_concurrency: i32,
+    #[prost(string, tag = "4")]
+    pub xudp_proxy_udp443: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DestinationOverrideMsg {
+    #[prost(message, optional, tag = "1")]
+    pub server: Option<ServerEndpointMsg>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -327,6 +448,10 @@ pub struct SenderConfigMsg {
     pub via: Option<IpOrDomain>,
     #[prost(message, optional, tag = "2")]
     pub stream_settings: Option<StreamConfigMsg>,
+    #[prost(message, optional, tag = "3")]
+    pub proxy_settings: Option<ProxyConfigMsg>,
+    #[prost(message, optional, tag = "4")]
+    pub multiplex_settings: Option<MultiplexingConfigMsg>,
     #[prost(int32, tag = "6")]
     pub target_strategy: i32,
 }
@@ -397,6 +522,8 @@ pub struct FreedomFinalRuleMsg {
 pub struct FreedomConfigMsg {
     #[prost(int32, tag = "1")]
     pub domain_strategy: i32,
+    #[prost(message, optional, tag = "3")]
+    pub destination_override: Option<DestinationOverrideMsg>,
     #[prost(uint32, tag = "4")]
     pub user_level: u32,
     #[prost(message, repeated, tag = "8")]
@@ -995,6 +1122,8 @@ fn parse_inbound_proxy(tm: &TypedMsg) -> Result<(String, InboundProtocol), Strin
                 "socks".to_string(),
                 InboundProtocol::Socks(SocksInbound {
                     accounts: cfg.accounts,
+                    auth: if cfg.auth_type == 1 { "password".to_string() } else { "noauth".to_string() },
+                    mixed: false,
                     udp_enabled: cfg.udp_enabled,
                     user_level: cfg.user_level,
                 }),
@@ -1303,7 +1432,7 @@ pub fn outbound_from_handler(
         return Err(format!("unexpected sender settings type '{}'", sender.r#type));
     }
     let sender_cfg: SenderConfigMsg = decode(&TypedMsg::from(sender))?;
-    let stream = match &sender_cfg.stream_settings {
+    let mut stream = match &sender_cfg.stream_settings {
         Some(sc) => StreamSpec::from_proto(sc)?,
         None => StreamSpec::tcp(),
     };
@@ -1373,9 +1502,22 @@ pub fn outbound_from_handler(
                     block_delay_max: max,
                 });
             }
+            let redirect = match cfg.destination_override.as_ref().and_then(|d| d.server.as_ref()).and_then(|srv| srv.address.as_ref().map(|a| (a, srv.port))) {
+                Some((a, port)) => {
+                    let ad = a.to_address()?;
+                    Some(match &ad {
+                        Address::Domain(d) if d.starts_with('/') || d.starts_with('@') => {
+                            d.clone()
+                        }
+                        Address::Ip(std::net::IpAddr::V6(_)) => format!("[{}]:{}", ad, port),
+                        _ => format!("{}:{}", ad, port),
+                    })
+                }
+                None => None,
+            };
             OutboundProtocol::Freedom(crate::proxy::FreedomConfig {
                 domain_strategy: map_domain_strategy(cfg.domain_strategy),
-                redirect: None,
+                redirect,
                 final_rules,
             })
         }
@@ -1525,6 +1667,35 @@ pub fn outbound_from_handler(
             ))
         }
     };
+    let mut dialer_proxy: Option<String> = None;
+    if let Some(ps) = &sender_cfg.proxy_settings {
+        if !ps.tag.is_empty() {
+            if ps.transport_layer_proxy {
+                let so = stream.sockopt.get_or_insert_with(Default::default);
+                so.dialer_proxy = Some(ps.tag.clone());
+            } else {
+                dialer_proxy = Some(ps.tag.clone());
+            }
+        }
+    }
+    if dialer_proxy.is_none() {
+        dialer_proxy = stream.sockopt.as_ref().and_then(|s| s.dialer_proxy.clone());
+    }
+    let target_strategy = if sender_cfg.target_strategy != 0 {
+        Some(map_domain_strategy(sender_cfg.target_strategy))
+    } else {
+        None
+    };
+    let mux = sender_cfg.multiplex_settings.as_ref().map(|m| crate::proxy::MuxConfig {
+        enabled: m.enabled,
+        concurrency: m.concurrency,
+        xudp_concurrency: m.xudp_concurrency,
+        xudp_proxy_udp443: if m.xudp_proxy_udp443.is_empty() {
+            "reject".to_string()
+        } else {
+            m.xudp_proxy_udp443.clone()
+        },
+    });
     Ok(OutboundSpec {
         tag: handler.tag.clone(),
         protocol,
@@ -1536,9 +1707,9 @@ pub fn outbound_from_handler(
             },
             None => None,
         },
-        target_strategy: None,
-        dialer_proxy: None,
-        mux: None,
+        target_strategy,
+        dialer_proxy,
+        mux,
         resolver: None,
     })
 }

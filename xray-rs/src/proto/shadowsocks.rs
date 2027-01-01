@@ -261,73 +261,23 @@ pub async fn handle_inbound(
         .await;
         return Ok(());
     }
-    let mut bs = [0u8; 50];
-    stream
-        .read_exact(&mut bs)
-        .await
-        .map_err(|e| format!("failed to read shadowsocks first packet: {e}"))?;
+    let hs_timeout = app.policy.user_policy(0).handshake.max(std::time::Duration::from_secs(5));
     let entries = cfg.users.all();
-    let mut matched = None;
-    for u in &entries {
-        let Ok((kind, key)) = parse_user_cipher(u) else {
-            continue;
-        };
-        let klen = kind.key_len();
-        if bs.len() < klen + 18 {
-            continue;
-        }
-        let salt = &bs[..klen];
-        let Ok(cipher) = ss_derive_cipher(kind, &key, salt) else {
-            continue;
-        };
-        let zeros = [0u8; 24];
-        if cipher
-            .open(&zeros[..kind.nonce_len()], &bs[klen..klen + 18])
-            .is_ok()
-        {
-            matched = Some((u.clone(), kind, key, klen));
-            break;
-        }
-    }
-    if let Some((user, kind, key, klen)) = matched {
-        let recv_salt = bs[..klen].to_vec();
-        let prebuffer = bs[klen..].to_vec();
-        let send_salt = random_salt(klen);
-        stream
-            .write_all(&send_salt)
-            .await
-            .map_err(|e| format!("failed to write shadowsocks salt: {e}"))?;
-        let ss = SsStream::new_server(stream, kind, &key, &recv_salt, &send_salt, prebuffer)?;
-        let mut boxed: BoxedStream = Box::new(ss);
-        let (addr, port) = read_ss_addr(&mut boxed).await?;
-        let target = Destination::new(addr, port);
-        app.handle_tcp(
-            tag,
-            "shadowsocks",
-            Some(user.email),
-            peer,
-            local,
-            0,
-            target,
-            boxed,
-            Vec::new(),
-        )
-        .await;
-        return Ok(());
-    }
     let ss2022_entries: Vec<_> = entries
         .iter()
         .filter(|u| Ss2022Method::from_str(&u.cipher).is_some())
         .cloned()
         .collect();
+    let mut server_psk: Option<Vec<u8>> = None;
+    let mut max_need = 50usize;
     if !ss2022_entries.is_empty() {
-        let server_psk = if let Some(pw) = &cfg.server_psk {
+        server_psk = if let Some(pw) = &cfg.server_psk {
             let method = Ss2022Method::from_str(&ss2022_entries[0].cipher).unwrap();
             Some(ss2022::decode_psk(pw, method.key_len())?)
         } else {
             None
         };
-        let max_need = ss2022_entries
+        max_need = ss2022_entries
             .iter()
             .filter_map(|u| Ss2022Method::from_str(&u.cipher))
             .map(|m| {
@@ -338,22 +288,35 @@ pub async fn handle_inbound(
                 }
             })
             .max()
-            .unwrap_or(50);
-        let mut bs64 = bs.to_vec();
-        if max_need > bs64.len() {
-            let mut extra = vec![0u8; max_need - bs64.len()];
-            stream
-                .read_exact(&mut extra)
-                .await
-                .map_err(|e| format!("failed to read shadowsocks 2022 handshake: {e}"))?;
-            bs64.extend_from_slice(&extra);
+            .unwrap_or(50)
+            .max(50);
+    }
+
+    let deadline = tokio::time::Instant::now() + hs_timeout;
+    let mut first_buf = vec![0u8; max_need];
+    let mut have = 0usize;
+    while have < max_need {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
         }
+        match tokio::time::timeout(rem, stream.read(&mut first_buf[have..max_need])).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => have += n,
+            Ok(Err(e)) => return Err(format!("failed to read shadowsocks first packet: {e}")),
+            Err(_) => break,
+        }
+    }
+    if have == 0 {
+        return Err("shadowsocks connection closed before header".to_string());
+    }
+    let mut bs_all = first_buf[..have].to_vec();
+
+    if !ss2022_entries.is_empty() {
         for user in &ss2022_entries {
-            if let Some(auth) =
-                ss2022::try_match_server(user, &bs64, server_psk.as_deref())?
-            {
+            if let Some(auth) = ss2022::try_match_server(user, &bs_all, server_psk.as_deref())? {
                 let consumed = auth.consumed;
-                let leftover = bs64[consumed..].to_vec();
+                let leftover = bs_all[consumed..].to_vec();
                 let (boxed, target) =
                     ss2022::complete_server(stream, auth, leftover).await?;
                 app.handle_tcp(
@@ -371,6 +334,67 @@ pub async fn handle_inbound(
                 return Ok(());
             }
         }
+    }
+
+    if bs_all.len() < 50 {
+        let mut extra = vec![0u8; 50 - bs_all.len()];
+        match tokio::time::timeout(hs_timeout, stream.read_exact(&mut extra)).await {
+            Ok(Ok(_)) => bs_all.extend_from_slice(&extra),
+            Ok(Err(e)) => return Err(format!("failed to read shadowsocks first packet: {e}")),
+            Err(_) => return Err("shadowsocks first packet read timeout".to_string()),
+        }
+    }
+
+    let mut matched = None;
+    for u in &entries {
+        let Ok((kind, key)) = parse_user_cipher(u) else {
+            continue;
+        };
+        let klen = kind.key_len();
+        if bs_all.len() < klen + 18 {
+            continue;
+        }
+        let salt = &bs_all[..klen];
+        let Ok(cipher) = ss_derive_cipher(kind, &key, salt) else {
+            continue;
+        };
+        let zeros = [0u8; 24];
+        if cipher
+            .open(&zeros[..kind.nonce_len()], &bs_all[klen..klen + 18])
+            .is_ok()
+        {
+            matched = Some((u.clone(), kind, key, klen));
+            break;
+        }
+    }
+    if let Some((user, kind, key, klen)) = matched {
+        let recv_salt = bs_all[..klen].to_vec();
+        let prebuffer = bs_all[klen..].to_vec();
+        let send_salt = random_salt(klen);
+        stream
+            .write_all(&send_salt)
+            .await
+            .map_err(|e| format!("failed to write shadowsocks salt: {e}"))?;
+        let ss = SsStream::new_server(stream, kind, &key, &recv_salt, &send_salt, prebuffer)?;
+        let mut boxed: BoxedStream = Box::new(ss);
+        let (addr, port) = match tokio::time::timeout(hs_timeout, read_ss_addr(&mut boxed)).await {
+            Ok(r) => r?,
+            Err(_) => return Err("shadowsocks address read timeout".to_string()),
+        };
+        let target = Destination::new(addr, port);
+        app.handle_tcp(
+            tag,
+            "shadowsocks",
+            Some(user.email),
+            peer,
+            local,
+            0,
+            target,
+            boxed,
+            Vec::new(),
+        )
+        .await;
+        return Ok(());
     }
     Err("failed to match a shadowsocks user".to_string())
 }
@@ -442,10 +466,9 @@ impl crate::app::PacketReader for SsUdpPacketReader {
         &'a mut self,
     ) -> Pin<Box<dyn Future<Output = std::io::Result<Option<Vec<u8>>>> + Send + 'a>> {
         Box::pin(async move {
-            match tokio::time::timeout(std::time::Duration::from_secs(60), self.rx.recv()).await {
-                Ok(Some(d)) => Ok(Some(d)),
-                Ok(None) => Ok(None),
-                Err(_) => Ok(None),
+            match self.rx.recv().await {
+                Some(d) => Ok(Some(d)),
+                None => Ok(None),
             }
         })
     }
@@ -512,6 +535,24 @@ fn decrypt_udp_request(
     users: &[Arc<SsUdpUser>],
     packet: &[u8],
 ) -> Option<(usize, Destination, Vec<u8>, u64)> {
+    for user in users.iter() {
+        if let SsUdpCrypto::S2022 { server } = &user.crypto {
+            if server.is_multi() {
+                if let Ok(dec) = server.decrypt(packet) {
+                    if dec.user_index < users.len() {
+                        return Some((
+                            dec.user_index,
+                            dec.target,
+                            dec.payload,
+                            dec.session_id,
+                        ));
+                    }
+                }
+                return None;
+            }
+            break;
+        }
+    }
     for (idx, user) in users.iter().enumerate() {
         match &user.crypto {
             SsUdpCrypto::Legacy { kind, key } => {

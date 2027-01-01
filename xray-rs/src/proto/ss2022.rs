@@ -317,6 +317,33 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+static REPLAY_SALTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Vec<u8>, u64>>> =
+    std::sync::OnceLock::new();
+
+fn check_and_store_salt(salt: &[u8]) -> bool {
+    static REPLAY_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = REPLAY_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap();
+    let cell = REPLAY_SALTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = cell.lock().unwrap();
+    let now = now_unix();
+    if map.len() >= 4096 || (map.len() > 0 && map.len() % 256 == 0) {
+        map.retain(|_, exp| *exp > now);
+    }
+    if let Some(exp) = map.get(salt) {
+        if *exp > now {
+            return false;
+        }
+    }
+    if map.len() >= 65536 {
+        map.retain(|_, exp| *exp > now);
+        if map.len() >= 65536 {
+            return false;
+        }
+    }
+    map.insert(salt.to_vec(), now + 60);
+    true
+}
+
 fn timestamp_ok(epoch: u64) -> bool {
     let now = now_unix();
     now.abs_diff(epoch) <= 30
@@ -378,6 +405,9 @@ pub fn try_match_server(
         pt[1], pt[2], pt[3], pt[4], pt[5], pt[6], pt[7], pt[8],
     ]);
     if !timestamp_ok(epoch) {
+        return Ok(None);
+    }
+    if !check_and_store_salt(salt) {
         return Ok(None);
     }
     let rest_len = u16::from_be_bytes([pt[9], pt[10]]) as usize;
@@ -486,11 +516,6 @@ impl Dec {
                         return Err("invalid shadowsocks 2022 chunk length".to_string());
                     }
                     let payload_len = u16::from_be_bytes([pt[0], pt[1]]) as usize;
-                    if payload_len == 0 {
-                        self.state = DecState::Eof;
-                        self.eof = true;
-                        return Ok(());
-                    }
                     self.state = DecState::DataNeedPayload(payload_len + 16);
                 }
                 DecState::DataNeedPayload(size) => {
@@ -636,8 +661,14 @@ impl AsyncRead for Ss2022Stream {
                 Poll::Ready(Ok(())) => {
                     let n = rb.filled().len();
                     if n == 0 {
-                        this.dec.eof = true;
-                        return Poll::Ready(Ok(()));
+                        if matches!(this.dec.state, DecState::DataNeedLen) && this.dec.raw.is_empty() {
+                            this.dec.eof = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "shadowsocks 2022 stream closed mid-chunk",
+                        )));
                     }
                     this.dec.raw.extend_from_slice(&tmp[..n]);
                 }
@@ -713,9 +744,9 @@ pub async fn complete_server(
     let mut buffered = leftover;
     while buffered.len() < need {
         let mut tmp = [0u8; 4096];
-        let n = stream
-            .read(&mut tmp)
+        let n = tokio::time::timeout(std::time::Duration::from_secs(30), stream.read(&mut tmp))
             .await
+            .map_err(|_| "shadowsocks 2022 request read timeout".to_string())?
             .map_err(|e| format!("failed to read shadowsocks 2022 request: {e}"))?;
         if n == 0 {
             return Err("unexpected eof in shadowsocks 2022 handshake".to_string());
@@ -1395,12 +1426,18 @@ impl Ss2022UdpClient {
                 let nonce: [u8; 12] = header[4..16].try_into().unwrap();
                 let pt = {
                     let mut map = self.remote_ciphers.lock().unwrap();
-                    if !map.contains_key(&server_sid) {
+                    if let Some(cipher) = map.get(&server_sid) {
+                        cipher.open(&nonce, &packet[16..])?
+                    } else {
+                        if map.len() >= 4096 {
+                            return Err("too many shadowsocks 2022 remote ciphers".to_string());
+                        }
                         let key = session_key(&self.psk, &sid_bytes, klen)?;
                         let cipher = make_stream_cipher(self.method, &key)?;
+                        let opened = cipher.open(&nonce, &packet[16..])?;
                         map.insert(server_sid, cipher);
+                        opened
                     }
-                    map.get(&server_sid).unwrap().open(&nonce, &packet[16..])?
                 };
                 (server_sid, packet_id, pt)
             }

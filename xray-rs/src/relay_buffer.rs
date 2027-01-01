@@ -2,8 +2,10 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, OnceLock};
 
 pub const TIER_SIZES: [usize; 4] = [16 * 1024, 32 * 1024, 64 * 1024, 128 * 1024];
-const TIER_POOL_CAPS: [usize; 4] = [3072, 256, 128, 64];
+const TIER_POOL_CAPS: [usize; 4] = [1024, 256, 128, 64];
 const LARGE_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const GROW_FULL_STREAK: u32 = 4;
+const SHRINK_LIGHT_STREAK: u32 = 8;
 
 struct BufferPools {
     buckets: [Mutex<Vec<Vec<u8>>>; 4],
@@ -66,6 +68,8 @@ pub struct RelayBuffer {
     pooled: bool,
     max_tier: usize,
     fixed_size: Option<usize>,
+    full_streak: u32,
+    light_streak: u32,
 }
 
 impl RelayBuffer {
@@ -77,6 +81,8 @@ impl RelayBuffer {
                 pooled: false,
                 max_tier: 0,
                 fixed_size: Some(((kb as usize) * 1024).clamp(1024, 1024 * 1024)),
+                full_streak: 0,
+                light_streak: 0,
             },
             _ => Self {
                 data: Vec::new(),
@@ -84,6 +90,8 @@ impl RelayBuffer {
                 pooled: true,
                 max_tier: max_tier(),
                 fixed_size: None,
+                full_streak: 0,
+                light_streak: 0,
             },
         }
     }
@@ -122,7 +130,57 @@ impl RelayBuffer {
         true
     }
 
+    pub fn shrink(&mut self) -> bool {
+        if !self.pooled {
+            return false;
+        }
+        let Some(tier) = self.tier else {
+            return false;
+        };
+        if tier == 0 {
+            return false;
+        }
+        let next = tier - 1;
+        let new_buf = acquire_from_pool(next);
+        let old_buf = std::mem::replace(&mut self.data, new_buf);
+        self.tier = Some(next);
+        release_to_pool(tier, old_buf);
+        true
+    }
+
+    pub fn record_read(&mut self, n: usize) {
+        if !self.pooled || self.tier.is_none() {
+            return;
+        }
+        let cap = self.data.len();
+        if n >= cap {
+            self.full_streak = self.full_streak.saturating_add(1);
+        } else {
+            self.full_streak = 0;
+        }
+        if n.saturating_mul(4) <= cap {
+            self.light_streak = self.light_streak.saturating_add(1);
+        } else {
+            self.light_streak = 0;
+        }
+    }
+
+    pub fn adjust(&mut self) {
+        if !self.pooled || self.tier.is_none() {
+            return;
+        }
+        if self.full_streak >= GROW_FULL_STREAK {
+            self.full_streak = 0;
+            self.grow();
+        } else if self.light_streak >= SHRINK_LIGHT_STREAK {
+            self.light_streak = 0;
+            self.shrink();
+        }
+    }
+
     pub fn reset(&mut self) {
+        self.full_streak = 0;
+        self.light_streak = 0;
         if let Some(tier) = self.tier.take() {
             let buf = std::mem::take(&mut self.data);
             if self.pooled {
@@ -189,6 +247,8 @@ mod tests {
             pooled: true,
             max_tier: 3,
             fixed_size: None,
+            full_streak: 0,
+            light_streak: 0,
         };
         buf.prepare();
         assert_eq!(buf.len(), TIER_SIZES[0]);
@@ -206,11 +266,118 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_grow_needs_four_consecutive_full_reads_and_respects_max_tier() {
+        let mut buf = RelayBuffer {
+            data: Vec::new(),
+            tier: None,
+            pooled: true,
+            max_tier: 2,
+            fixed_size: None,
+            full_streak: 0,
+            light_streak: 0,
+        };
+        buf.prepare();
+        assert_eq!(buf.len(), TIER_SIZES[0]);
+        for _ in 0..3 {
+            let cap = buf.len();
+            buf.record_read(cap);
+            buf.adjust();
+            assert_eq!(buf.len(), TIER_SIZES[0]);
+        }
+        let cap = buf.len();
+        buf.record_read(cap - 1);
+        buf.adjust();
+        assert_eq!(buf.len(), TIER_SIZES[0]);
+
+        for _ in 0..4 {
+            let cap = buf.len();
+            buf.record_read(cap);
+            buf.adjust();
+        }
+        assert_eq!(buf.len(), TIER_SIZES[1]);
+
+        for _ in 0..4 {
+            let cap = buf.len();
+            buf.record_read(cap);
+            buf.adjust();
+        }
+        assert_eq!(buf.len(), TIER_SIZES[2]);
+
+        for _ in 0..8 {
+            let cap = buf.len();
+            buf.record_read(cap);
+            buf.adjust();
+        }
+        assert_eq!(buf.len(), TIER_SIZES[2]);
+
+        buf.max_tier = 3;
+        for _ in 0..4 {
+            let cap = buf.len();
+            buf.record_read(cap);
+            buf.adjust();
+        }
+        assert_eq!(buf.len(), TIER_SIZES[3]);
+    }
+
+    #[test]
+    fn adaptive_shrink_returns_light_buffer_to_smaller_tier() {
+        let mut buf = RelayBuffer::for_policy(None);
+        buf.prepare();
+        assert!(buf.grow());
+        assert!(buf.grow());
+        assert_eq!(buf.len(), TIER_SIZES[2]);
+
+        for _ in 0..7 {
+            let cap = buf.len();
+            buf.record_read(cap / 8);
+            buf.adjust();
+            assert_eq!(buf.len(), TIER_SIZES[2]);
+        }
+        let cap = buf.len();
+        buf.record_read(cap / 8);
+        buf.adjust();
+        assert_eq!(buf.len(), TIER_SIZES[1]);
+
+        for _ in 0..3 {
+            let cap = buf.len();
+            buf.record_read(cap);
+            buf.adjust();
+        }
+        for _ in 0..7 {
+            let cap = buf.len();
+            buf.record_read(cap / 8);
+            buf.adjust();
+        }
+        assert_eq!(buf.len(), TIER_SIZES[1]);
+        let cap = buf.len();
+        buf.record_read(cap / 8);
+        buf.adjust();
+        assert_eq!(buf.len(), TIER_SIZES[0]);
+
+        for _ in 0..10 {
+            let cap = buf.len();
+            buf.record_read(1);
+            buf.adjust();
+        }
+        assert_eq!(buf.len(), TIER_SIZES[0]);
+    }
+
+    #[test]
     fn fixed_buffer_ignores_pool_growth() {
         let mut buf = RelayBuffer::for_policy(Some(24));
         buf.prepare();
         assert_eq!(buf.len(), 24 * 1024);
         assert!(!buf.grow());
+        for _ in 0..10 {
+            buf.record_read(24 * 1024);
+            buf.adjust();
+        }
+        assert_eq!(buf.len(), 24 * 1024);
+        for _ in 0..10 {
+            buf.record_read(1);
+            buf.adjust();
+        }
+        assert_eq!(buf.len(), 24 * 1024);
         buf.reset();
         assert!(buf.is_empty());
         buf.prepare();

@@ -25,12 +25,23 @@ pub enum DomainRule {
 
 impl DomainRule {
     pub fn matches(&self, host: &str) -> bool {
-        let host = host.to_ascii_lowercase();
+        let lowered;
+        let host = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            lowered = host.to_ascii_lowercase();
+            lowered.as_str()
+        } else {
+            host
+        };
         let host = host.trim_end_matches('.');
         match self {
             DomainRule::Substr(s) => host.contains(s.as_str()),
             DomainRule::Regex(r) => r.is_match(&host),
-            DomainRule::Domain(d) => host == d || host.ends_with(&format!(".{d}")),
+            DomainRule::Domain(d) => {
+                host == d
+                    || (host.len() > d.len()
+                        && host.as_bytes()[host.len() - d.len() - 1] == b'.'
+                        && host.ends_with(d.as_str()))
+            }
             DomainRule::Full(f) => host == f,
             DomainRule::Geo { entries, attrs } => entries.iter().any(|e| {
                 (attrs.is_empty()
@@ -823,7 +834,10 @@ impl Router {
         Ok(())
     }
 
-    pub fn compile_proto_config(&self, config: &pb::xray::app::router::Config) -> Vec<CompiledRule> {
+    pub fn compile_proto_config(
+        &self,
+        config: &pb::xray::app::router::Config,
+    ) -> Result<Vec<CompiledRule>, String> {
         config.rule.iter().map(compile_proto_rule).collect()
     }
 
@@ -832,7 +846,7 @@ impl Router {
         config: &pb::xray::app::router::Config,
         append: bool,
     ) -> Result<(), String> {
-        let new_rules = self.compile_proto_config(config);
+        let new_rules = self.compile_proto_config(config)?;
         let mut state = self.state.write().unwrap();
         let mut balancers = if append {
             state.balancers.clone()
@@ -1516,12 +1530,13 @@ pub fn parse_ip_rule(rule: &str) -> IpRule {
     }
 }
 
-fn parse_ports(list: &[String]) -> Vec<(u16, u16)> {
+fn parse_ports(list: &[String]) -> Result<Vec<(u16, u16)>, String> {
     let mut out = Vec::new();
     for s in list {
-        let _ = crate::config::parse_port_string(s, &mut out);
+        crate::config::parse_port_string(s, &mut out)
+            .map_err(|e| format!("invalid port '{s}': {e}"))?;
     }
-    out
+    Ok(out)
 }
 
 fn compile_json_rule(rule: &RoutingRuleJson) -> Result<CompiledRule, String> {
@@ -1543,22 +1558,22 @@ fn compile_json_rule(rule: &RoutingRuleJson) -> Result<CompiledRule, String> {
         compiled.ips = ips.iter().map(|i| parse_ip_rule(i)).collect();
     }
     if let Some(p) = &rule.port {
-        compiled.ports = parse_ports(p);
+        compiled.ports = parse_ports(p)?;
     }
     if let Some(s) = rule.source_ip.as_ref().or(rule.source.as_ref()) {
         compiled.source_ips = s.iter().map(|i| parse_ip_rule(i)).collect();
     }
     if let Some(p) = &rule.source_port {
-        compiled.source_ports = parse_ports(p);
+        compiled.source_ports = parse_ports(p)?;
     }
     if let Some(ips) = &rule.local_ip {
         compiled.local_ips = ips.iter().map(|i| parse_ip_rule(i)).collect();
     }
     if let Some(p) = &rule.local_port {
-        compiled.local_ports = parse_ports(p);
+        compiled.local_ports = parse_ports(p)?;
     }
     if let Some(routes) = &rule.vless_route {
-        compiled.vless_routes = parse_ports(routes);
+        compiled.vless_routes = parse_ports(routes)?;
     }
     if let Some(processes) = &rule.process {
         compiled.processes = processes
@@ -1616,6 +1631,22 @@ fn compile_json_rule(rule: &RoutingRuleJson) -> Result<CompiledRule, String> {
     if let Some(attrs) = &rule.attrs {
         compiled.attrs = compile_attrs(attrs);
     }
+    if compiled
+        .ips
+        .iter()
+        .chain(&compiled.source_ips)
+        .chain(&compiled.local_ips)
+        .any(|r| r.never)
+    {
+        return Err("invalid or unresolvable ip/geoip rule in routing rule".to_string());
+    }
+    if compiled
+        .domains
+        .iter()
+        .any(|d| matches!(d, DomainRule::Never))
+    {
+        return Err("invalid or unresolvable domain/geosite rule in routing rule".to_string());
+    }
     Ok(compiled)
 }
 
@@ -1650,7 +1681,12 @@ pub(crate) fn compile_proto_ip(rules: &[pb::xray::common::geodata::IpRule]) -> V
                         None
                     };
                     if let Some(addr) = addr {
-                        net = IpNet::new(addr, cidr.prefix as u8).ok();
+                        let max_prefix: u32 = if addr.is_ipv4() { 32 } else { 128 };
+                        if u32::from(cidr.prefix) > max_prefix {
+                            net = None;
+                        } else {
+                            net = IpNet::new(addr, cidr.prefix as u8).ok();
+                        }
                     }
                 }
                 out.push(IpRule {
@@ -1735,7 +1771,27 @@ pub fn ports_from_proto(list: &Option<pb::xray::common::net::PortList>) -> Vec<(
     }
 }
 
-pub fn compile_proto_rule(rule: &pb::xray::app::router::RoutingRule) -> CompiledRule {
+fn check_proto_ports(
+    label: &str,
+    list: &Option<pb::xray::common::net::PortList>,
+) -> Result<(), String> {
+    if let Some(pl) = list {
+        for r in &pl.range {
+            if r.from > 65535 || r.to > 65535 || r.from > r.to {
+                return Err(format!("invalid {label} range {}-{}", r.from, r.to));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn compile_proto_rule(
+    rule: &pb::xray::app::router::RoutingRule,
+) -> Result<CompiledRule, String> {
+    check_proto_ports("port", &rule.port_list)?;
+    check_proto_ports("source_port", &rule.source_port_list)?;
+    check_proto_ports("local_port", &rule.local_port_list)?;
+    check_proto_ports("vless_route", &rule.vless_route_list)?;
     let mut compiled = CompiledRule {
         rule_tag: rule.rule_tag.clone(),
         ..Default::default()
@@ -1781,7 +1837,28 @@ pub fn compile_proto_rule(rule: &pb::xray::app::router::RoutingRule) -> Compiled
     compiled.inbound_tags = rule.inbound_tag.clone();
     compiled.protocols = rule.protocol.clone();
     compiled.attrs = compile_attrs(&rule.attributes);
-    compiled
+    if compiled
+        .ips
+        .iter()
+        .chain(&compiled.source_ips)
+        .chain(&compiled.local_ips)
+        .any(|r| r.never)
+    {
+        return Err("invalid or unresolvable ip/geoip rule in routing rule".to_string());
+    }
+    if compiled
+        .domains
+        .iter()
+        .any(|d| matches!(d, DomainRule::Never))
+    {
+        return Err("invalid or unresolvable domain/geosite rule in routing rule".to_string());
+    }
+    if compiled.outbound_tag.as_deref().unwrap_or("").is_empty()
+        && compiled.balancer_tag.as_deref().unwrap_or("").is_empty()
+    {
+        return Err("neither outboundTag nor balancerTag is specified in routing rule".to_string());
+    }
+    Ok(compiled)
 }
 
 pub fn context_from_proto(ctx: &pb::xray::app::router::command::RoutingContext) -> RouteContext {

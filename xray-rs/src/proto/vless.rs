@@ -200,13 +200,24 @@ pub async fn handle_inbound(
     if !cfg.decryption.is_empty() && cfg.decryption != "none" && cfg.enc.is_none() {
         return Err(format!("vless inbound unsupported decryption: {}", cfg.decryption));
     }
+    let handshake_timeout = app
+        .policy
+        .user_policy(0)
+        .handshake
+        .max(std::time::Duration::from_secs(5));
+    let tls_active = tls.is_some();
+    let has_vless_enc = cfg.enc.is_some();
     let stream: BoxedStream = if let Some(inst) = cfg.enc.clone() {
-        crate::proto::vless_encryption::server_handshake(stream, inst).await?
+        tokio::time::timeout(
+            handshake_timeout,
+            crate::proto::vless_encryption::server_handshake(stream, inst),
+        )
+        .await
+        .map_err(|_| "vless encryption handshake timed out".to_string())??
     } else {
         stream
     };
     let mut tee = crate::fallback::TeeStream::new(stream);
-    let handshake_timeout = app.policy.user_policy(0).handshake;
     let parsed: Result<(std::sync::Arc<crate::users::UserEntry>, String, u8, Destination, [u8; 16]), String> =
         match tokio::time::timeout(handshake_timeout, async {
             let mut ver = [0u8; 1];
@@ -266,6 +277,9 @@ pub async fn handle_inbound(
                             "account {} is not able to use flow {}",
                             user.email, flow
                         ));
+                    }
+                    if !tls_active && !has_vless_enc {
+                        return Err("xtls-rprx-vision requires TLS, REALITY, or VLESS encryption".to_string());
                     }
                     if cmd[0] == 2 {
                         return Err("xtls-rprx-vision does not support UDP".to_string());
@@ -366,6 +380,7 @@ pub async fn handle_inbound(
                 local,
                 vless_route,
                 client,
+                flow == "xtls-rprx-vision" || (user.flow == "xtls-rprx-vision" && flow.is_empty()),
             )
             .await
         }

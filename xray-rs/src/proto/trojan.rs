@@ -52,10 +52,11 @@ pub fn write_addr(out: &mut Vec<u8>, addr: &Address, port: u16) {
 
 pub async fn read_addr_from<R: tokio::io::AsyncRead + Unpin>(stream: &mut R) -> Result<(Address, u16), String> {
     let mut atyp = [0u8; 1];
-    stream
-        .read_exact(&mut atyp)
-        .await
-        .map_err(|e| format!("failed to read trojan address type: {e}"))?;
+    match stream.read(&mut atyp).await {
+        Ok(0) => return Err("trojan eof before address".to_string()),
+        Ok(_) => {}
+        Err(e) => return Err(format!("trojan address io error: {e}")),
+    }
     let addr = match atyp[0] {
         1 => {
             let mut b = [0u8; 4];
@@ -94,7 +95,9 @@ pub async fn handle_inbound(
     local: SocketAddr,
 ) -> Result<(), String> {
     let mut tee = crate::fallback::TeeStream::new(stream);
-    let parsed: Result<(crate::users::UserEntry, u8, Destination), String> = async {
+    let hs_timeout = app.policy.user_policy(0).handshake;
+    let hs_timeout = if hs_timeout.is_zero() { std::time::Duration::from_secs(60) } else { hs_timeout };
+    let parsed_fut = async {
         let mut hash = [0u8; 56];
         tee.read_exact(&mut hash)
             .await
@@ -104,9 +107,8 @@ pub async fn handle_inbound(
             .to_ascii_lowercase();
         let user = cfg
             .users
-            .find(|u| u.id == hash_str)
-            .ok_or_else(|| "not a valid trojan user".to_string())?
-            .clone();
+            .find_by_id(&hash_str)
+            .ok_or_else(|| "not a valid trojan user".to_string())?;
         let mut crlf = [0u8; 2];
         tee.read_exact(&mut crlf)
             .await
@@ -127,8 +129,11 @@ pub async fn handle_inbound(
             return Err("invalid trojan request terminator".to_string());
         }
         Ok((user, cmd[0], Destination::new(addr, port)))
-    }
-    .await;
+    };
+    let parsed = match tokio::time::timeout(hs_timeout, parsed_fut).await {
+        Ok(r) => r,
+        Err(_) => Err("trojan request header read timed out".to_string()),
+    };
     let (user, cmd, target) = match parsed {
         Ok(v) => v,
         Err(e) => {
@@ -147,7 +152,7 @@ pub async fn handle_inbound(
             app.handle_tcp(
                 tag,
                 "trojan",
-                Some(user.email),
+                Some(user.email.clone()),
                 peer,
                 local,
                 0,
@@ -162,7 +167,7 @@ pub async fn handle_inbound(
             app.handle_udp_stream(
                 tag,
                 "trojan",
-                Some(user.email),
+                Some(user.email.clone()),
                 peer,
                 local,
                 0,
@@ -184,18 +189,13 @@ impl TrojanPacketReader {
     async fn read_next(&mut self) -> io::Result<Option<Vec<u8>>> {
         let (_addr, _port) = match read_addr_from(&mut self.inner).await {
             Ok(v) => v,
-            Err(e) if e.contains("failed to read trojan address type") || e.contains("early eof") => {
+            Err(e) if e.contains("trojan eof before address") => {
                 return Ok(None);
             }
             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
         };
         let mut lb = [0u8; 2];
-        if let Err(e) = self.inner.read_exact(&mut lb).await {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
-                return Ok(None);
-            }
-            return Err(e);
-        }
+        self.inner.read_exact(&mut lb).await?;
         let len = u16::from_be_bytes(lb) as usize;
         let mut crlf = [0u8; 2];
         self.inner.read_exact(&mut crlf).await?;

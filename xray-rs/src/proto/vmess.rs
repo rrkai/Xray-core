@@ -1190,6 +1190,9 @@ pub async fn handle_inbound(
     peer: SocketAddr,
     local: SocketAddr,
 ) -> Result<(), String> {
+    let hs_timeout = app.policy.user_policy(0).handshake;
+    let hs_timeout = if hs_timeout.is_zero() { Duration::from_secs(60) } else { hs_timeout };
+    let (user, req) = match tokio::time::timeout(hs_timeout, async {
     let mut auth_id = [0u8; 16];
     stream
         .read_exact(&mut auth_id)
@@ -1295,6 +1298,11 @@ pub async fn handle_inbound(
     let (user, header_data) =
         matched.ok_or_else(|| "invalid vmess user".to_string())?;
     let req = parse_vmess_request_header(&header_data)?;
+    Ok::<_, String>((user, req))
+    }).await {
+        Ok(r) => r?,
+        Err(_) => return Err("vmess request header read timed out".to_string()),
+    };
 
     let mut resp_key = [0u8; 16];
     resp_key.copy_from_slice(&Sha256::digest(req.body_key)[..16]);
@@ -1360,7 +1368,7 @@ pub async fn handle_inbound(
         3 => {
             let vm_stream: BoxedStream =
                 Box::new(VmessStream::new_server(stream, rd_body, wr_body));
-            app.handle_xudp_mux(tag, "vmess", Some(user.email), peer, local, 0, vm_stream)
+            app.handle_xudp_mux(tag, "vmess", Some(user.email), peer, local, 0, vm_stream, false)
                 .await
         }
         other => Err(format!("unsupported vmess command {other}")),

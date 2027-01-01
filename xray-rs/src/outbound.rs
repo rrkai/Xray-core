@@ -368,12 +368,14 @@ pub(crate) async fn dial_core(
                         }
                         return Err("dialerProxy chain is too deep".to_string());
                     }
+                    let allow_unix = cfg.redirect.as_deref().is_some_and(|r| !r.is_empty());
                     dial_direct_opts(
                         &dest,
                         &cfg.domain_strategy,
                         resolver.as_deref(),
                         env.send_through.as_deref(),
                         env.sockopt.as_ref(),
+                        allow_unix,
                     )
                     .await
                 }
@@ -561,6 +563,7 @@ pub(crate) fn connect_server<'a>(
             env.resolver.as_deref(),
             env.send_through.as_deref(),
             env.sockopt.as_ref(),
+            false,
         )
         .await?
     };
@@ -599,7 +602,7 @@ pub(crate) async fn dial_direct(
     strategy: &str,
     resolver: Option<&crate::dns::DnsResolver>,
 ) -> Result<BoxedStream, String> {
-    dial_direct_opts(target, strategy, resolver, None, None).await
+    dial_direct_opts(target, strategy, resolver, None, None, false).await
 }
 
 pub(crate) async fn dial_direct_opts(
@@ -608,11 +611,14 @@ pub(crate) async fn dial_direct_opts(
     resolver: Option<&crate::dns::DnsResolver>,
     send_through: Option<&str>,
     sockopt: Option<&SockoptSettings>,
+    allow_unix: bool,
 ) -> Result<BoxedStream, String> {
     let strategy = strategy.to_ascii_lowercase();
     match &target.address {
         Address::Ip(ip) => connect_tcp_addr(*ip, target.port, send_through, sockopt).await,
-        Address::Domain(domain) if domain.starts_with('/') || domain.starts_with('@') => {
+        Address::Domain(domain)
+            if allow_unix && (domain.starts_with('/') || domain.starts_with('@')) =>
+        {
             #[cfg(unix)]
             {
                 let stream = tokio::net::UnixStream::connect(domain)
@@ -1131,10 +1137,14 @@ async fn connect_tcp_addr(
         #[cfg(target_os = "linux")]
         {
             let so = sockopt.cloned();
-            let stream = tokio::task::spawn_blocking(move || {
-                connect_mptcp_blocking(ip, port, local_ip, so.as_ref())
-            })
+            let stream = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::task::spawn_blocking(move || {
+                    connect_mptcp_blocking(ip, port, local_ip, so.as_ref())
+                }),
+            )
             .await
+            .map_err(|_| format!("mptcp dial {ip}:{port} timed out"))?
             .map_err(|e| format!("mptcp dial task failed: {e}"))??;
             stream
                 .set_nonblocking(true)
@@ -1168,10 +1178,13 @@ async fn connect_tcp_addr(
             .bind(std::net::SocketAddr::new(local_ip, 0))
             .map_err(|e| format!("failed to bind sendThrough {local_ip}: {e}"))?;
     }
-    let stream = socket
-        .connect(std::net::SocketAddr::new(ip, port))
-        .await
-        .map_err(|e| format!("failed to dial {ip}:{port}: {e}"))?;
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        socket.connect(std::net::SocketAddr::new(ip, port)),
+    )
+    .await
+    .map_err(|_| format!("dial {ip}:{port} timed out"))?
+    .map_err(|e| format!("failed to dial {ip}:{port}: {e}"))?;
     let _ = stream.set_nodelay(true);
     crate::proxy::tune_tcp_socket(&stream);
     Ok(Box::new(stream))

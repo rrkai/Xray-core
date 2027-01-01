@@ -668,6 +668,9 @@ impl App {
             order.clone()
         };
         self.router.set_outbound_tags(tags);
+        if self.router.default_outbound().is_none() {
+            self.router.set_default_outbound(Some(tag.clone()));
+        }
         self.start_reverse_bridge_for_tag(&tag);
         Ok(())
     }
@@ -689,6 +692,9 @@ impl App {
             order.clone()
         };
         self.router.set_outbound_tags(tags);
+        if self.router.default_outbound().as_deref() == Some(tag) {
+            self.router.set_default_outbound(None);
+        }
         Ok(())
     }
 
@@ -837,7 +843,16 @@ impl App {
         let src_ip = src.ip();
         let route_level = user
             .as_deref()
-            .map(|email| self.user_level(inbound_tag, email));
+            .map(|email| self.user_level(inbound_tag, email))
+            .or_else(|| {
+                let inbounds = self.inbounds.read().unwrap();
+                match inbounds.get(inbound_tag).map(|e| &e.spec.protocol) {
+                    Some(crate::inbound::InboundProtocol::Socks(s)) => Some(s.user_level),
+                    Some(crate::inbound::InboundProtocol::Http(h)) => Some(h.user_level),
+                    Some(crate::inbound::InboundProtocol::Dokodemo(d)) => Some(d.user_level),
+                    _ => None,
+                }
+            });
         let level = route_level.unwrap_or(0);
         let online_policy = self.policy.user_policy(level);
         let _online_guard = user
@@ -1081,8 +1096,13 @@ impl App {
                 TrafficCounters::new(self, inbound_tag, Some(&outbound.tag), user, level);
             log_accepted(&target, &ctx.inbound_tag, &outbound.tag);
             let level_policy = self.policy.user_policy(level);
+            let dial_timeout = if level_policy.handshake.is_zero() {
+                std::time::Duration::from_secs(60)
+            } else {
+                level_policy.handshake
+            };
             let server = tokio::time::timeout(
-                level_policy.handshake,
+                dial_timeout,
                 outbound::dial_with_ctx(
                     &outbound,
                     &target,
@@ -1181,11 +1201,9 @@ async fn relay_plain(
     let mut c2s = RelayBuffer::for_policy(policy.buffer_size_kb);
     let mut c2s_off = 0usize;
     let mut c2s_len = 0usize;
-    let mut grow_c2s = false;
     let mut s2c = RelayBuffer::for_policy(policy.buffer_size_kb);
     let mut s2c_off = 0usize;
     let mut s2c_len = 0usize;
-    let mut grow_s2c = false;
     let mut c_eof = false;
     let mut s_eof = false;
     let mut c_shut = false;
@@ -1224,7 +1242,6 @@ async fn relay_plain(
                                 bytes: 0,
                             });
                             c2s.reset();
-                            grow_c2s = false;
                             progressed = true;
                         }
                         Err(e) => return Poll::Ready(Err(e.to_string())),
@@ -1329,12 +1346,8 @@ async fn relay_plain(
                         }
                     }
                     if flush_ready {
-                        if grow_c2s {
-                            c2s.grow();
-                            grow_c2s = false;
-                        }
+                        c2s.adjust();
                         c2s.prepare();
-                        let cap = c2s.len();
                         let read_res: Poll<std::io::Result<usize>> = {
                             let mut rb = ReadBuf::new(c2s.as_mut_slice());
                             match Pin::new(&mut *client).poll_read(cx, &mut rb) {
@@ -1350,9 +1363,7 @@ async fn relay_plain(
                                 } else {
                                     c2s_len = n;
                                     c2s_off = 0;
-                                    if n == cap {
-                                        grow_c2s = true;
-                                    }
+                                    c2s.record_read(n);
                                 }
                                 progressed = true;
                             }
@@ -1380,7 +1391,6 @@ async fn relay_plain(
                                 bytes: 0,
                             });
                             s2c.reset();
-                            grow_s2c = false;
                             progressed = true;
                         }
                         Err(e) => return Poll::Ready(Err(e.to_string())),
@@ -1485,12 +1495,8 @@ async fn relay_plain(
                         }
                     }
                     if flush_ready {
-                        if grow_s2c {
-                            s2c.grow();
-                            grow_s2c = false;
-                        }
+                        s2c.adjust();
                         s2c.prepare();
-                        let cap = s2c.len();
                         let read_res: Poll<std::io::Result<usize>> = {
                             let mut rb = ReadBuf::new(s2c.as_mut_slice());
                             match Pin::new(&mut *server).poll_read(cx, &mut rb) {
@@ -1506,9 +1512,7 @@ async fn relay_plain(
                                 } else {
                                     s2c_len = n;
                                     s2c_off = 0;
-                                    if n == cap {
-                                        grow_s2c = true;
-                                    }
+                                    s2c.record_read(n);
                                 }
                                 progressed = true;
                             }
@@ -1697,6 +1701,30 @@ pub enum UdpStreamFraming {
     TrojanAddr,
 }
 
+pub(crate) async fn read_trojan_udp_frame<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+) -> std::io::Result<Option<(crate::net::Destination, Vec<u8>)>> {
+    let (addr, port) = match crate::proto::trojan::read_addr_from(stream).await {
+        Ok(v) => v,
+        Err(e) if e.contains("trojan eof before address") => return Ok(None),
+        Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+    };
+    let mut lb = [0u8; 2];
+    stream.read_exact(&mut lb).await?;
+    let len = u16::from_be_bytes(lb) as usize;
+    let mut crlf = [0u8; 2];
+    stream.read_exact(&mut crlf).await?;
+    if &crlf != b"\r\n" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid trojan udp packet terminator",
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await?;
+    Ok(Some((crate::net::Destination::new(addr, port), payload)))
+}
+
 struct StreamPacketReader {
     inner: tokio::io::ReadHalf<BoxedStream>,
     framing: UdpStreamFraming,
@@ -1707,12 +1735,12 @@ impl StreamPacketReader {
         match self.framing {
             UdpStreamFraming::VlessLength => {
                 let mut lb = [0u8; 2];
-                if let Err(e) = self.inner.read_exact(&mut lb).await {
-                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                        return Ok(None);
-                    }
-                    return Err(e);
+                match self.inner.read(&mut lb[..1]).await {
+                    Ok(0) => return Ok(None),
+                    Ok(_) => {}
+                    Err(e) => return Err(e),
                 }
+                self.inner.read_exact(&mut lb[1..]).await?;
                 let len = u16::from_be_bytes(lb) as usize;
                 if len == 0 {
                     return Ok(Some(Vec::new()));
@@ -1722,32 +1750,10 @@ impl StreamPacketReader {
                 Ok(Some(payload))
             }
             UdpStreamFraming::TrojanAddr => {
-                let (_addr, _port) = match crate::proto::trojan::read_addr_from(&mut self.inner).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if e.contains("early eof")
-                            || e.contains("unexpected end")
-                            || e.contains("failed to read trojan address type:")
-                        {
-                            return Ok(None);
-                        }
-                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
-                    }
-                };
-                let mut lb = [0u8; 2];
-                self.inner.read_exact(&mut lb).await?;
-                let len = u16::from_be_bytes(lb) as usize;
-                let mut crlf = [0u8; 2];
-                self.inner.read_exact(&mut crlf).await?;
-                if &crlf != b"\r\n" {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "invalid trojan udp packet terminator",
-                    ));
+                match read_trojan_udp_frame(&mut self.inner).await? {
+                    Some((_d, payload)) => Ok(Some(payload)),
+                    None => Ok(None),
                 }
-                let mut payload = vec![0u8; len];
-                self.inner.read_exact(&mut payload).await?;
-                Ok(Some(payload))
             }
         }
     }
@@ -1835,6 +1841,29 @@ impl App {
         framing: UdpStreamFraming,
         client: BoxedStream,
     ) -> Result<(), String> {
+        let existing_id = ACTIVE_CONN_ID.try_with(|id| *id).ok();
+        let (conn_id, _local_guard, _cancel) = match existing_id {
+            Some(id) => (id, None, self.connection_cancel(id)),
+            None => {
+                let (id, cancel, guard) = self.register_connection(inbound_tag);
+                (id, Some(guard), Some(cancel))
+            }
+        };
+        if let Some(email) = &user {
+            self.set_connection_user(conn_id, Some(email));
+        }
+        let stream_level = user
+            .as_deref()
+            .map(|e| self.user_level(inbound_tag, e))
+            .unwrap_or(0);
+        let online_policy = self.policy.user_policy(stream_level);
+        let _online_guard = user
+            .as_deref()
+            .filter(|email| !email.is_empty() && online_policy.user_online)
+            .map(|email| {
+                let map = self.stats.online_map(&format!("user>>>{email}>>>online"));
+                crate::stats::OnlineIpGuard::new(map, src.ip().to_string())
+            });
         let mut fake_protocol = None;
         if self.sniffing_for(inbound_tag).enabled {
             if let Address::Ip(ip) = target.address {
@@ -1851,7 +1880,16 @@ impl App {
         let domain = target.address.domain().map(|s| s.to_string());
         let route_level = user
             .as_deref()
-            .map(|email| self.user_level(inbound_tag, email));
+            .map(|email| self.user_level(inbound_tag, email))
+            .or_else(|| {
+                let inbounds = self.inbounds.read().unwrap();
+                match inbounds.get(inbound_tag).map(|e| &e.spec.protocol) {
+                    Some(crate::inbound::InboundProtocol::Socks(s)) => Some(s.user_level),
+                    Some(crate::inbound::InboundProtocol::Http(h)) => Some(h.user_level),
+                    Some(crate::inbound::InboundProtocol::Dokodemo(d)) => Some(d.user_level),
+                    _ => None,
+                }
+            });
         let ctx = RouteContext {
             inbound_tag: inbound_tag.to_string(),
             network: Some(Network::Udp),
@@ -2015,25 +2053,13 @@ impl App {
                         tokio::select! {
                             r = async {
                                 loop {
-                                    let (addr, port) = match crate::proto::trojan::read_addr_from(&mut cr).await {
-                                        Ok(v) => v,
-                                        Err(e) => {
-                                            if e.contains("early eof") || e.contains("unexpected end") || e.contains("failed to read trojan address type") {
-                                                break;
-                                            }
-                                            return Err(e);
-                                        }
+                                    let (addr, port, payload_vec) = match read_trojan_udp_frame(&mut cr).await {
+                                        Ok(Some((d, p))) => (d.address, d.port, p),
+                                        Ok(None) => break,
+                                        Err(e) => return Err(format!("trojan udp read failed: {e}")),
                                     };
-                                    let mut lb = [0u8; 2];
-                                    if cr.read_exact(&mut lb).await.is_err() { break; }
-                                    let len = u16::from_be_bytes(lb) as usize;
-                                    let mut crlf = [0u8; 2];
-                                    if cr.read_exact(&mut crlf).await.is_err() { break; }
-                                    if &crlf != b"\r\n" {
-                                        return Err("invalid trojan udp packet terminator".to_string());
-                                    }
-                                    let mut payload = vec![0u8; len];
-                                    if cr.read_exact(&mut payload).await.is_err() { break; }
+                                    let len = payload_vec.len();
+                                    let payload = payload_vec.as_slice();
                                     let dest = if redirect_active {
                                         effective.clone()
                                     } else {
@@ -2084,6 +2110,20 @@ impl App {
                 res
             }
             _ => {
+                if matches!(framing, UdpStreamFraming::TrojanAddr) {
+                    return self
+                        .handle_trojan_udp_outbound(
+                            inbound_tag,
+                            inbound_protocol,
+                            user.as_deref(),
+                            route_level.unwrap_or(0),
+                            src,
+                            local,
+                            vless_route,
+                            client,
+                        )
+                        .await;
+                }
                 let (mut up_reader, mut up_writer) =
                     outbound::dial_udp_with_context(&outbound, &target, Some(inbound_protocol), Some(self), Some(&ctx)).await?;
                 let (cr, cw) = tokio::io::split(client);
@@ -2145,6 +2185,201 @@ impl App {
 
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_trojan_udp_outbound(
+        self: &Arc<Self>,
+        inbound_tag: &str,
+        inbound_protocol: &str,
+        user: Option<&str>,
+        level: u32,
+        src: SocketAddr,
+        local: SocketAddr,
+        vless_route: u16,
+        client: BoxedStream,
+    ) -> Result<(), String> {
+        let (cr, cw) = tokio::io::split(client);
+        let mut cr = cr;
+        let cw = Arc::new(tokio::sync::Mutex::new(cw));
+        let mut sessions: HashMap<
+            (String, u16),
+            tokio::sync::mpsc::Sender<Vec<u8>>,
+        > = HashMap::new();
+        loop {
+            let (dest, payload) = match tokio::time::timeout(
+                std::time::Duration::from_secs(600),
+                read_trojan_udp_frame(&mut cr),
+            )
+            .await
+            {
+                Ok(Ok(Some(v))) => v,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return Err(format!("trojan udp read failed: {e}")),
+                Err(_) => return Err("trojan udp session idle timeout".to_string()),
+            };
+            if payload.is_empty() {
+                continue;
+            }
+            sessions.retain(|_, tx| !tx.is_closed());
+            let key = (dest.address.to_string(), dest.port);
+            if let Some(tx) = sessions.get(&key) {
+                let _ = tx.try_send(payload);
+                continue;
+            }
+            if sessions.len() >= 512 {
+                continue;
+            }
+            let ctx = RouteContext {
+                inbound_tag: inbound_tag.to_string(),
+                network: Some(Network::Udp),
+                source_ips: vec![src.ip()],
+                target_ips: match &dest.address {
+                    Address::Ip(ip) => vec![*ip],
+                    Address::Domain(_) => Vec::new(),
+                },
+                resolved_target_ips: Vec::new(),
+                local_ips: vec![local.ip()],
+                source_port: src.port(),
+                target_port: dest.port,
+                local_port: local.port(),
+                vless_route,
+                target_domain: dest.address.domain().map(|s| s.to_string()),
+                protocol: Some(inbound_protocol.to_string()),
+                user: user.map(|s| s.to_string()),
+                attrs: HashMap::new(),
+                inbound_name: Some(inbound_protocol.to_string()),
+                level: Some(level),
+                original_target: Some(network_dest_string("udp", &dest)),
+                route_target: None,
+            };
+            let decision = match self.pick_route(&ctx).await {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            let Some(ob) = self.get_outbound(&decision.outbound_tag) else { continue; };
+            if matches!(ob.protocol, OutboundProtocol::Blackhole) {
+                continue;
+            }
+            if let Some(portal) = self.get_reverse_portal(&decision.outbound_tag) {
+                let opened = portal.open_udp(&dest, src, local);
+                let Ok((mut up_reader, mut up_writer)) = opened else { continue; };
+                if up_writer.write_packet(&payload).await.is_err() {
+                    continue;
+                }
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+                sessions.insert(key, tx);
+                let cw2 = cw.clone();
+                let dest2 = dest.clone();
+                tokio::spawn(async move {
+                    let idle_dur = std::time::Duration::from_secs(120);
+                    let idle = tokio::time::sleep(idle_dur);
+                    tokio::pin!(idle);
+                    loop {
+                        tokio::select! {
+                            _ = &mut idle => break,
+                            m = rx.recv() => match m {
+                                Some(p) => {
+                                    idle.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+                                    if up_writer.write_packet(&p).await.is_err() { break; }
+                                }
+                                None => break,
+                            },
+                            r = up_reader.read_packet() => match r {
+                                Ok(Some(p)) if !p.is_empty() => {
+                                    idle.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+                                    let mut frame = Vec::with_capacity(32 + p.len());
+                                    crate::proto::trojan::write_addr(&mut frame, &dest2.address, dest2.port);
+                                    frame.extend_from_slice(&(p.len() as u16).to_be_bytes());
+                                    frame.extend_from_slice(b"\r\n");
+                                    frame.extend_from_slice(&p);
+                                    let mut w = cw2.lock().await;
+                                    if w.write_all(&frame).await.is_err() { break; }
+                                    drop(w);
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                });
+                continue;
+            }
+            let dial_fut = outbound::dial_udp_with_context(
+                &ob,
+                &dest,
+                Some(inbound_protocol),
+                Some(self),
+                Some(&ctx),
+            );
+            let (mut up_reader, mut up_writer) = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                dial_fut,
+            )
+            .await
+            {
+                Ok(Ok(v)) => v,
+                _ => continue,
+            };
+            let counters = TrafficCounters::new(
+                self,
+                inbound_tag,
+                Some(&ob.tag),
+                user,
+                level,
+            );
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                up_writer.write_packet(&payload),
+            )
+            .await
+            .is_err()
+            {
+                continue;
+            }
+            counters.add_up(payload.len() as i64);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            sessions.insert(key, tx);
+            let cw2 = cw.clone();
+            let dest2 = dest.clone();
+            tokio::spawn(async move {
+                let idle_dur = std::time::Duration::from_secs(120);
+                let idle = tokio::time::sleep(idle_dur);
+                tokio::pin!(idle);
+                loop {
+                    tokio::select! {
+                        _ = &mut idle => break,
+                        m = rx.recv() => match m {
+                            Some(p) => {
+                                idle.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+                                if tokio::time::timeout(std::time::Duration::from_secs(10), up_writer.write_packet(&p)).await.is_err() {
+                                    break;
+                                }
+                                counters.add_up(p.len() as i64);
+                            }
+                            None => break,
+                        },
+                        r = up_reader.read_packet() => match r {
+                            Ok(Some(p)) if !p.is_empty() => {
+                                idle.as_mut().reset(tokio::time::Instant::now() + idle_dur);
+                                let mut frame = Vec::with_capacity(32 + p.len());
+                                crate::proto::trojan::write_addr(&mut frame, &dest2.address, dest2.port);
+                                frame.extend_from_slice(&(p.len() as u16).to_be_bytes());
+                                frame.extend_from_slice(b"\r\n");
+                                frame.extend_from_slice(&p);
+                                let mut w = cw2.lock().await;
+                                if tokio::time::timeout(std::time::Duration::from_secs(15), w.write_all(&frame)).await.is_err() {
+                                    break;
+                                }
+                                drop(w);
+                                counters.add_down(p.len() as i64);
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
     pub async fn handle_udp_packets(
         self: &Arc<Self>,
         inbound_tag: &str,
@@ -2168,6 +2403,18 @@ impl App {
         if let Some(email) = user.as_deref() {
             self.set_connection_user(conn_id, Some(email));
         }
+        let pkt_online_level = user
+            .as_deref()
+            .map(|e| self.user_level(inbound_tag, e))
+            .unwrap_or(0);
+        let pkt_policy = self.policy.user_policy(pkt_online_level);
+        let _online_guard = user
+            .as_deref()
+            .filter(|email| !email.is_empty() && pkt_policy.user_online)
+            .map(|email| {
+                let map = self.stats.online_map(&format!("user>>>{email}>>>online"));
+                crate::stats::OnlineIpGuard::new(map, src.ip().to_string())
+            });
         let mut fake_protocol = None;
         if self.sniffing_for(inbound_tag).enabled {
             if let Address::Ip(ip) = target.address {
@@ -2184,7 +2431,16 @@ impl App {
         let domain = target.address.domain().map(|s| s.to_string());
         let route_level = user
             .as_deref()
-            .map(|email| self.user_level(inbound_tag, email));
+            .map(|email| self.user_level(inbound_tag, email))
+            .or_else(|| {
+                let inbounds = self.inbounds.read().unwrap();
+                match inbounds.get(inbound_tag).map(|e| &e.spec.protocol) {
+                    Some(crate::inbound::InboundProtocol::Socks(s)) => Some(s.user_level),
+                    Some(crate::inbound::InboundProtocol::Http(h)) => Some(h.user_level),
+                    Some(crate::inbound::InboundProtocol::Dokodemo(d)) => Some(d.user_level),
+                    _ => None,
+                }
+            });
         let ctx = RouteContext {
             inbound_tag: inbound_tag.to_string(),
             network: Some(Network::Udp),
@@ -2218,11 +2474,19 @@ impl App {
             let (mut up_reader, mut up_writer) = portal.open_udp(&target, src, local)?;
             let up_counters = counters.clone();
             let down_counters = counters.clone();
+            let last_active = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now_unix_ms()));
+            let idle_ms = self
+                .policy
+                .user_policy(level)
+                .conn_idle
+                .max(std::time::Duration::from_secs(5))
+                .as_millis() as u64;
             let res: Result<(), String> = tokio::select! {
                 r = async {
                     loop {
                         match reader.read_packet().await {
                             Ok(Some(payload)) => {
+                                last_active.store(now_unix_ms(), std::sync::atomic::Ordering::Relaxed);
                                 if payload.is_empty() {
                                     continue;
                                 }
@@ -2242,6 +2506,7 @@ impl App {
                     loop {
                         match up_reader.read_packet().await {
                             Ok(Some(payload)) => {
+                                last_active.store(now_unix_ms(), std::sync::atomic::Ordering::Relaxed);
                                 if payload.is_empty() {
                                     continue;
                                 }
@@ -2261,6 +2526,15 @@ impl App {
                     match cancel.as_ref() {
                         Some(c) => c.cancelled().await,
                         None => std::future::pending::<()>().await,
+                    }
+                } => Ok(()),
+                _ = async {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        let elapsed = now_unix_ms().saturating_sub(last_active.load(std::sync::atomic::Ordering::Relaxed));
+                        if elapsed >= idle_ms {
+                            break;
+                        }
                     }
                 } => Ok(()),
             };
@@ -2286,11 +2560,19 @@ impl App {
         .await?;
         let up_counters = counters.clone();
         let down_counters = counters.clone();
+        let last_active = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now_unix_ms()));
+        let idle_ms = self
+            .policy
+            .user_policy(level)
+            .conn_idle
+            .max(std::time::Duration::from_secs(5))
+            .as_millis() as u64;
         tokio::select! {
             r = async {
                 loop {
                     match reader.read_packet().await {
                         Ok(Some(payload)) => {
+                            last_active.store(now_unix_ms(), std::sync::atomic::Ordering::Relaxed);
                             if payload.is_empty() {
                                 continue;
                             }
@@ -2310,6 +2592,7 @@ impl App {
                 loop {
                     match up_reader.read_packet().await {
                         Ok(Some(payload)) => {
+                            last_active.store(now_unix_ms(), std::sync::atomic::Ordering::Relaxed);
                             if payload.is_empty() {
                                 continue;
                             }
@@ -2333,10 +2616,26 @@ impl App {
                     None => std::future::pending::<()>().await,
                 }
             } => Ok(()),
+            _ = async {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let elapsed = now_unix_ms().saturating_sub(last_active.load(std::sync::atomic::Ordering::Relaxed));
+                    if elapsed >= idle_ms {
+                        break;
+                    }
+                }
+            } => Ok(()),
         }
     }
 }
 
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub(crate) fn parse_mux_port_addr_at(
     meta: &[u8],
@@ -2415,20 +2714,23 @@ pub(crate) fn build_mux_udp_response_dest(
     session_id: u16,
     dest: &crate::net::Destination,
     payload: &[u8],
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
+    if payload.len() > 8192 {
+        return None;
+    }
     let mut meta = Vec::with_capacity(32);
     meta.extend_from_slice(&session_id.to_be_bytes());
     meta.push(2u8);
     meta.push(1u8);
     meta.push(2u8);
     crate::proto::vless::write_uuid_addr(&mut meta, &dest.address, dest.port);
-    let n = payload.len().min(u16::MAX as usize);
+    let n = payload.len();
     let mut frame = Vec::with_capacity(2 + meta.len() + 2 + n);
     frame.extend_from_slice(&(meta.len() as u16).to_be_bytes());
     frame.extend_from_slice(&meta);
     frame.extend_from_slice(&(n as u16).to_be_bytes());
     frame.extend_from_slice(&payload[..n]);
-    frame
+    Some(frame)
 }
 
 pub(crate) fn build_mux_tcp_frame(session_id: u16, status: u8, option: u8, payload: Option<&[u8]>) -> Vec<u8> {
@@ -2587,11 +2889,31 @@ impl App {
         local: SocketAddr,
         vless_route: u16,
         client: BoxedStream,
+            vision_udp_only: bool,
     ) -> Result<(), String> {
         let level_opt = user
             .as_deref()
             .map(|email| self.user_level(inbound_tag, email));
         let level = level_opt.unwrap_or(0);
+        let existing_id = ACTIVE_CONN_ID.try_with(|id| *id).ok();
+        let (mux_conn_id, _mux_guard, _mux_cancel) = match existing_id {
+            Some(id) => (id, None, self.connection_cancel(id)),
+            None => {
+                let (id, cancel, guard) = self.register_connection(inbound_tag);
+                (id, Some(guard), Some(cancel))
+            }
+        };
+        if let Some(email) = user.as_deref() {
+            self.set_connection_user(mux_conn_id, Some(email));
+        }
+        let mux_online_policy = self.policy.user_policy(level);
+        let _mux_online_guard = user
+            .as_deref()
+            .filter(|email| !email.is_empty() && mux_online_policy.user_online)
+            .map(|email| {
+                let map = self.stats.online_map(&format!("user>>>{email}>>>online"));
+                crate::stats::OnlineIpGuard::new(map, src.ip().to_string())
+            });
         let _base_counters =
             TrafficCounters::new(self, inbound_tag, None, user.as_deref(), level);
         let (mut cr, mut cw) = tokio::io::split(client);
@@ -2723,7 +3045,7 @@ impl App {
                                                     if payload.is_empty() {
                                                         continue;
                                                     }
-                                                    let frame = build_mux_udp_response_dest(session_id, &target_r, &payload);
+                                                    let Some(frame) = build_mux_udp_response_dest(session_id, &target_r, &payload) else { continue; };
                                                     if tx_r.send(frame).is_err() {
                                                         break;
                                                     }
@@ -2840,7 +3162,7 @@ impl App {
                                                         if payload.is_empty() {
                                                             continue;
                                                         }
-                                                        let frame = build_mux_udp_response_dest(session_id, &target_r, &payload);
+                                                        let Some(frame) = build_mux_udp_response_dest(session_id, &target_r, &payload) else { continue; };
                                                         if tx_r.send(frame).is_err() {
                                                             break;
                                                         }
@@ -2863,6 +3185,10 @@ impl App {
                                 }
                                 }
                             } else if network == 1 {
+                                if vision_udp_only {
+                                    let _ = tx.send(build_mux_tcp_frame(session_id, 3, 2, None));
+                                    continue;
+                                }
                                 let dial_result = if let Some(portal) = reverse_portal.clone() {
                                     portal.open_tcp(&target, src, local)
                                 } else {

@@ -843,6 +843,11 @@ impl StreamSpec {
                 spec.sockopt = Some(parsed);
             }
         }
+        if let Some(t) = obj.get("tcpSettings").and_then(|v| v.as_object()) {
+            if t.get("acceptProxyProtocol").and_then(|v| v.as_bool()).unwrap_or(false) {
+                spec.sockopt.get_or_insert_with(SockoptSettings::default).accept_proxy_protocol = true;
+            }
+        }
         if let Some(fm) = obj.get("finalmask") {
             spec.finalmask = crate::finalmask::FinalMaskSpec::from_json(Some(fm))?;
         }
@@ -1001,6 +1006,9 @@ impl StreamSpec {
             if w.path.is_empty() {
                 w.path = "/".to_string();
             }
+            if ws.get("acceptProxyProtocol").and_then(|v| v.as_bool()).unwrap_or(false) {
+                spec.sockopt.get_or_insert_with(SockoptSettings::default).accept_proxy_protocol = true;
+            }
             spec.ws = Some(w);
         }
         if let Some(hu) = obj.get("httpupgradeSettings").and_then(|v| v.as_object()) {
@@ -1021,6 +1029,9 @@ impl StreamSpec {
             }
             if h.path.is_empty() {
                 h.path = "/".to_string();
+            }
+            if hu.get("acceptProxyProtocol").and_then(|v| v.as_bool()).unwrap_or(false) {
+                spec.sockopt.get_or_insert_with(SockoptSettings::default).accept_proxy_protocol = true;
             }
             spec.http_upgrade = Some(h);
         }
@@ -1245,6 +1256,7 @@ impl StreamSpec {
                 other => return Err(format!("unsupported transport protocol in proto: {other}")),
             }
         }
+        spec.sockopt = sc.socket_settings.as_ref().map(|s| s.to_sockopt());
         let _ = TlsCertMsg::default();
         spec.validate_supported()?;
         Ok(spec)
@@ -1528,9 +1540,13 @@ pub async fn tls_ping_handshake(
             .with_no_client_auth()
     };
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let tcp = tokio::net::TcpStream::connect((ip, port))
-        .await
-        .map_err(|e| format!("Failed to dial tcp: {e}"))?;
+    let tcp = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::net::TcpStream::connect((ip, port)),
+    )
+    .await
+    .map_err(|_| "dial tcp timed out".to_string())?
+    .map_err(|e| format!("Failed to dial tcp: {e}"))?;
     let name_str = if use_sni {
         domain.to_string()
     } else {
@@ -1539,9 +1555,9 @@ pub async fn tls_ping_handshake(
     let server_name = ServerName::try_from(name_str)
         .map_err(|e| format!("invalid server name: {e}"))?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
-    let stream = connector
-        .connect(server_name, tcp)
+    let stream = tokio::time::timeout(std::time::Duration::from_secs(15), connector.connect(server_name, tcp))
         .await
+        .map_err(|_| "tls handshake timeout".to_string())?
         .map_err(|e| format!("{e}"))?;
     let conn = stream.get_ref().1;
     let version = match conn.protocol_version() {
@@ -1835,39 +1851,20 @@ struct XrayCertVerifier {
     verify_names: Vec<ServerName<'static>>,
 }
 
-impl rustls::client::danger::ServerCertVerifier for XrayCertVerifier {
-    fn verify_server_cert(
+impl XrayCertVerifier {
+    fn verify_names_chain(
         &self,
         end_entity: &rustls::pki_types::CertificateDer<'_>,
         intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        server_name: &ServerName<'_>,
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        use sha2::{Digest, Sha256};
-        if !self.pins.is_empty() {
-            let hash = Sha256::digest(end_entity.as_ref());
-            if self.pins.iter().any(|p| p.as_slice() == hash.as_slice()) {
-                return Ok(rustls::client::danger::ServerCertVerified::assertion());
-            }
-            return Err(rustls::Error::General(
-                "peer certificate SHA-256 pin mismatch".to_string(),
-            ));
-        }
+        use rustls::client::danger::ServerCertVerifier as _;
         let Some(inner) = &self.inner else {
             return Err(rustls::Error::General(
                 "no trusted root certificates configured".to_string(),
             ));
         };
-        if self.verify_names.is_empty() {
-            return inner.verify_server_cert(
-                end_entity,
-                intermediates,
-                server_name,
-                ocsp_response,
-                now,
-            );
-        }
         let mut last_err = None;
         for name in &self.verify_names {
             match inner.verify_server_cert(
@@ -1884,6 +1881,51 @@ impl rustls::client::danger::ServerCertVerifier for XrayCertVerifier {
         Err(last_err.unwrap_or(rustls::Error::General(
             "certificate name verification failed".to_string(),
         )))
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for XrayCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use sha2::{Digest, Sha256};
+        if !self.pins.is_empty() {
+            let matched = std::iter::once(end_entity)
+                .chain(intermediates.iter())
+                .any(|cert| {
+                    let hash = Sha256::digest(cert.as_ref());
+                    self.pins.iter().any(|p| p.as_slice() == hash.as_slice())
+                });
+            if !matched {
+                return Err(rustls::Error::General(
+                    "peer certificate SHA-256 pin mismatch".to_string(),
+                ));
+            }
+            if !self.verify_names.is_empty() {
+                return self.verify_names_chain(end_entity, intermediates, ocsp_response, now);
+            }
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        let Some(inner) = &self.inner else {
+            return Err(rustls::Error::General(
+                "no trusted root certificates configured".to_string(),
+            ));
+        };
+        if self.verify_names.is_empty() {
+            return inner.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            );
+        }
+        self.verify_names_chain(end_entity, intermediates, ocsp_response, now)
     }
 
     fn verify_tls12_signature(
@@ -2300,6 +2342,35 @@ pub(crate) fn apply_kx_profile(
     provider.kx_groups = ordered;
 }
 
+fn build_client_root_store(tls: &TlsSettings) -> Result<rustls::RootCertStore, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    if !tls.disable_system_root {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    for c in &tls.certificates {
+        let pem: Vec<u8> = if let Some(f) = &c.cert_file {
+            std::fs::read(f).map_err(|e| format!("failed to read certificate file {f}: {e}"))?
+        } else if let Some(s) = &c.cert_str {
+            s.clone().into_bytes()
+        } else {
+            continue;
+        };
+        let mut rd = Cursor::new(pem);
+        let mut added = false;
+        for item in rustls_pemfile::certs(&mut rd) {
+            let der = item.map_err(|e| format!("failed to parse client certificate PEM: {e}"))?;
+            roots
+                .add(der)
+                .map_err(|e| format!("failed to add client root certificate: {e}"))?;
+            added = true;
+        }
+        if !added {
+            return Err("tls client certificate entry has no valid certificate PEM".to_string());
+        }
+    }
+    Ok(roots)
+}
+
 fn build_tls_client_config(tls: &TlsSettings) -> Result<rustls::ClientConfig, String> {
     ensure_crypto_provider();
     if !tls.ech_config_list.trim().is_empty() {
@@ -2349,17 +2420,15 @@ fn build_tls_client_config(tls: &TlsSettings) -> Result<rustls::ClientConfig, St
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&versions)
         .map_err(|e| format!("failed to build tls client config: {e}"))?;
-    let cfg = if tls.allow_insecure {
+    let roots = build_client_root_store(tls)?;
+    let cfg = if tls.allow_insecure && pins.is_empty() && verify_names.is_empty() {
+        crate::log_warning!("tls allowInsecure is enabled; server certificate verification is disabled");
         let verifier = Arc::new(NoCertVerifier(provider.clone()));
         builder
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth()
     } else if !pins.is_empty() || !verify_names.is_empty() {
-        let mut roots = rustls::RootCertStore::empty();
-        if !tls.disable_system_root {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        }
         let inner = if roots.is_empty() {
             None
         } else {
@@ -2388,10 +2457,6 @@ fn build_tls_client_config(tls: &TlsSettings) -> Result<rustls::ClientConfig, St
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth()
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        if !tls.disable_system_root {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        }
         builder
             .with_root_certificates(roots)
             .with_no_client_auth()
@@ -2528,6 +2593,20 @@ pub enum PreparedInbound {
     ProxyProtocol {
         inner: Box<PreparedInbound>,
     },
+}
+
+impl PreparedInbound {
+    pub fn contains_reality(&self) -> bool {
+        match self {
+            PreparedInbound::Plain => false,
+            PreparedInbound::Reality { .. } => true,
+            PreparedInbound::Tls { inner, .. }
+            | PreparedInbound::Ws { inner, .. }
+            | PreparedInbound::HttpUpgrade { inner, .. }
+            | PreparedInbound::FinalMask { inner, .. }
+            | PreparedInbound::ProxyProtocol { inner, .. } => inner.contains_reality(),
+        }
+    }
 }
 
 pub fn prepare_inbound(stream: &StreamSpec) -> Result<PreparedInbound, String> {
@@ -2707,9 +2786,9 @@ pub async fn accept_inbound(
         }
         PreparedInbound::ProxyProtocol { inner } => {
             let mut stream = stream;
-            consume_proxy_protocol(&mut stream).await?;
+            let proxy_peer = consume_proxy_protocol(&mut stream).await?;
             let (s, info) = Box::pin(accept_inbound(inner, stream, peer, local_addr)).await?;
-            Ok((s, info))
+            Ok((s, merge_peer_override(info, proxy_peer)))
         }
         PreparedInbound::FinalMask { mask, inner } => {
             let masked = crate::finalmask::wrap_tcp_server(stream, mask)?;
@@ -2797,7 +2876,7 @@ pub async fn accept_inbound(
     }
 }
 
-async fn consume_proxy_protocol(stream: &mut BoxedStream) -> Result<(), String> {
+async fn consume_proxy_protocol(stream: &mut BoxedStream) -> Result<Option<std::net::SocketAddr>, String> {
     let mut first = [0u8; 1];
     stream
         .read_exact(&mut first)
@@ -2820,11 +2899,40 @@ async fn consume_proxy_protocol(stream: &mut BoxedStream) -> Result<(), String> 
                 return Err("PROXY protocol v1 header too long".to_string());
             }
         }
-        let line = String::from_utf8_lossy(&buf[..buf.len() - 2]);
-        if !line.starts_with("PROXY ") {
+        let line = std::str::from_utf8(&buf[..buf.len() - 2])
+            .map_err(|_| "invalid PROXY protocol v1 encoding".to_string())?;
+        let parts: Vec<&str> = line.split(' ').collect();
+        if parts.first().copied() != Some("PROXY") || parts.len() < 2 {
             return Err("invalid PROXY protocol v1 signature".to_string());
         }
-        Ok(())
+        match parts[1] {
+            "UNKNOWN" => Ok(None),
+            proto @ ("TCP4" | "TCP6") => {
+                if parts.len() != 6 {
+                    return Err("malformed PROXY protocol v1 address fields".to_string());
+                }
+                let src_ip: std::net::IpAddr = parts[2]
+                    .parse()
+                    .map_err(|_| "invalid PROXY v1 source IP".to_string())?;
+                let dst_ip: std::net::IpAddr = parts[3]
+                    .parse()
+                    .map_err(|_| "invalid PROXY v1 destination IP".to_string())?;
+                let src_port: u16 = parts[4]
+                    .parse()
+                    .map_err(|_| "invalid PROXY v1 source port".to_string())?;
+                let _dst_port: u16 = parts[5]
+                    .parse()
+                    .map_err(|_| "invalid PROXY v1 destination port".to_string())?;
+                if proto == "TCP4" && (!src_ip.is_ipv4() || !dst_ip.is_ipv4()) {
+                    return Err("PROXY TCP4 header carries non-IPv4 address".to_string());
+                }
+                if proto == "TCP6" && (!src_ip.is_ipv6() || !dst_ip.is_ipv6()) {
+                    return Err("PROXY TCP6 header carries non-IPv6 address".to_string());
+                }
+                Ok(Some(std::net::SocketAddr::new(src_ip, src_port)))
+            }
+            other => Err(format!("unsupported PROXY protocol v1 command {other}")),
+        }
     } else if first[0] == b'\r' {
         let mut rest = [0u8; 15];
         stream
@@ -2839,18 +2947,47 @@ async fn consume_proxy_protocol(stream: &mut BoxedStream) -> Result<(), String> 
         if ver_cmd >> 4 != 2 {
             return Err(format!("unsupported PROXY protocol version {}", ver_cmd >> 4));
         }
-        let len = u16::from_be_bytes([rest[13], rest[14]]) as usize;
-        if len > 65535 {
-            return Err("invalid PROXY protocol v2 length".to_string());
+        let cmd = ver_cmd & 0x0f;
+        if cmd > 1 {
+            return Err(format!("unsupported PROXY protocol v2 command {cmd}"));
         }
+        let len = u16::from_be_bytes([rest[13], rest[14]]) as usize;
+        let mut payload = vec![0u8; len];
         if len > 0 {
-            let mut payload = vec![0u8; len];
             stream
                 .read_exact(&mut payload)
                 .await
                 .map_err(|e| format!("failed to read PROXY v2 payload: {e}"))?;
         }
-        Ok(())
+        if cmd == 0 {
+            return Ok(None);
+        }
+        let fam = rest[12] >> 4;
+        if fam == 0x1 {
+            if len < 12 {
+                return Err("short PROXY v2 IPv4 address block".to_string());
+            }
+            let ip = std::net::Ipv4Addr::new(payload[0], payload[1], payload[2], payload[3]);
+            let port = u16::from_be_bytes([payload[8], payload[9]]);
+            return Ok(Some(std::net::SocketAddr::new(
+                std::net::IpAddr::V4(ip),
+                port,
+            )));
+        }
+        if fam == 0x2 {
+            if len < 36 {
+                return Err("short PROXY v2 IPv6 address block".to_string());
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&payload[..16]);
+            let ip = std::net::Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([payload[32], payload[33]]);
+            return Ok(Some(std::net::SocketAddr::new(
+                std::net::IpAddr::V6(ip),
+                port,
+            )));
+        }
+        Ok(None)
     } else {
         Err("invalid PROXY protocol version".to_string())
     }
@@ -2924,7 +3061,12 @@ pub(crate) async fn apply_tls_client(
     let server_name = ServerName::try_from(server_name_str.clone())
         .map_err(|e| format!("invalid TLS server name {server_name_str}: {e}"))?;
     let cfg = build_tls_client_config(&tls)?;
-    crate::reality::connect_tls_switchable(stream, server_name, Arc::new(cfg)).await
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        crate::reality::connect_tls_switchable(stream, server_name, Arc::new(cfg)),
+    )
+    .await
+    .map_err(|_| "tls client handshake timeout".to_string())?
 }
 
 pub async fn connect_outbound(
@@ -2990,9 +3132,13 @@ pub async fn connect_outbound(
             let req = req
                 .body(())
                 .map_err(|e| format!("failed to build websocket request: {e}"))?;
-            let (ws_stream, _resp) = tokio_tungstenite::client_async(req, stream)
-                .await
-                .map_err(|e| format!("websocket connect failed: {e}"))?;
+            let (ws_stream, _resp) = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                tokio_tungstenite::client_async(req, stream),
+            )
+            .await
+            .map_err(|_| "websocket handshake timeout".to_string())?
+            .map_err(|e| format!("websocket connect failed: {e}"))?;
             Ok(bridge_websocket(ws_stream))
         }
         "httpupgrade" => {
@@ -3041,13 +3187,23 @@ pub async fn connect_outbound(
                 let _ = stream.shutdown().await;
                 return Err(format!("httpupgrade request failed: {e}"));
             }
-            let head = match read_http_head(&mut stream, 65536).await {
-                Ok(h) => h,
-                Err(e) => {
+            let head = match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                read_http_head(&mut stream, 65536),
+            )
+            .await
+            {
+                Ok(Ok(h)) => h,
+                Ok(Err(e)) => {
                     let _ = stream.shutdown().await;
                     return Err(e);
                 }
+                Err(_) => {
+                    let _ = stream.shutdown().await;
+                    return Err("httpupgrade response timeout".to_string());
+                }
             };
+
             let head_str = String::from_utf8_lossy(&head);
             let mut lines = head_str.lines();
             let status_line = lines.next().unwrap_or("");
@@ -3207,6 +3363,9 @@ struct GrpcHunkStream {
     read_pos: usize,
     eof_read: bool,
     send_closed: bool,
+    is_server: bool,
+    pending_frame: Vec<u8>,
+    pending_pos: usize,
 }
 
 impl GrpcHunkStream {
@@ -3220,6 +3379,9 @@ impl GrpcHunkStream {
             read_pos: 0,
             eof_read: false,
             send_closed: false,
+            is_server: true,
+            pending_frame: Vec::new(),
+            pending_pos: 0,
         }
     }
 
@@ -3237,6 +3399,44 @@ impl GrpcHunkStream {
             read_pos: 0,
             eof_read: false,
             send_closed: false,
+            is_server: false,
+            pending_frame: Vec::new(),
+            pending_pos: 0,
+        }
+    }
+
+    fn flush_pending(&mut self, cx: &mut std::task::Context<'_>) -> std::io::Result<bool> {
+        loop {
+            if self.pending_pos >= self.pending_frame.len() {
+                self.pending_frame.clear();
+                self.pending_pos = 0;
+                return Ok(true);
+            }
+            let remaining = &self.pending_frame[self.pending_pos..];
+            let send = self.send.as_mut().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "grpc send stream missing")
+            })?;
+            send.reserve_capacity(remaining.len().min(16384));
+            let cap = send.capacity();
+            if cap == 0 {
+                return match send.poll_capacity(cx) {
+                    std::task::Poll::Pending => Ok(false),
+                    std::task::Poll::Ready(Some(Ok(_))) => continue,
+                    std::task::Poll::Ready(None) => Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "grpc send stream closed",
+                    )),
+                    std::task::Poll::Ready(Some(Err(e))) => {
+                        Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, e.to_string()))
+                    }
+                };
+            }
+            let n = cap.min(remaining.len()).min(16384);
+            let chunk = bytes::Bytes::copy_from_slice(&remaining[..n]);
+            send.send_data(chunk, false).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, e.to_string())
+            })?;
+            self.pending_pos += n;
         }
     }
 }
@@ -3368,6 +3568,12 @@ impl AsyncRead for GrpcHunkStream {
                     )))
                 }
                 Some(std::task::Poll::Ready(None)) => {
+                    if !this.frame_buf.is_empty() {
+                        return std::task::Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "grpc stream closed with incomplete message frame",
+                        )));
+                    }
                     this.eof_read = true;
                     continue;
                 }
@@ -3392,77 +3598,65 @@ impl AsyncWrite for GrpcHunkStream {
         if buf.is_empty() {
             return std::task::Poll::Ready(Ok(0));
         }
-        let send = match this.send.as_mut() {
-            Some(send) => send,
-            None => {
-                return std::task::Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "grpc send stream missing",
-                )))
-            }
-        };
-        send.reserve_capacity(buf.len() + 16);
-        let mut cap = send.capacity();
-        if cap <= 16 {
-            match send.poll_capacity(cx) {
-                std::task::Poll::Pending => return std::task::Poll::Pending,
-                std::task::Poll::Ready(None) => {
-                    return std::task::Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "grpc send stream closed",
-                    )))
-                }
-                std::task::Poll::Ready(Some(Err(e))) => {
-                    return std::task::Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        e.to_string(),
-                    )))
-                }
-                std::task::Poll::Ready(Some(Ok(_))) => cap = send.capacity(),
-            }
+        if let Err(e) = this.flush_pending(cx) {
+            return std::task::Poll::Ready(Err(e));
         }
-        let take = buf.len().min(cap.saturating_sub(16));
-        if take == 0 {
+        if !this.pending_frame.is_empty() {
             return std::task::Poll::Pending;
         }
+        let take = buf.len().min(65536);
         let mut proto = Vec::with_capacity(take + 10);
         proto.push(0x0a);
         push_varint(&mut proto, take as u64);
         proto.extend_from_slice(&buf[..take]);
-        let mut frame = Vec::with_capacity(5 + proto.len());
-        frame.push(0);
-        frame.extend_from_slice(&(proto.len() as u32).to_be_bytes());
-        frame.extend_from_slice(&proto);
-        match send.send_data(bytes::Bytes::from(frame), false) {
-            Ok(()) => std::task::Poll::Ready(Ok(take)),
-            Err(e) => std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                e.to_string(),
-            ))),
+        this.pending_frame.clear();
+        this.pending_frame.reserve(5 + proto.len());
+        this.pending_frame.push(0);
+        this.pending_frame
+            .extend_from_slice(&(proto.len() as u32).to_be_bytes());
+        this.pending_frame.extend_from_slice(&proto);
+        this.pending_pos = 0;
+        match this.flush_pending(cx) {
+            Ok(_) => std::task::Poll::Ready(Ok(take)),
+            Err(e) => std::task::Poll::Ready(Err(e)),
         }
     }
 
     fn poll_flush(
         self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
+        let this = self.get_mut();
+        match this.flush_pending(cx) {
+            Ok(true) => std::task::Poll::Ready(Ok(())),
+            Ok(false) => std::task::Poll::Pending,
+            Err(e) => std::task::Poll::Ready(Err(e)),
+        }
     }
 
     fn poll_shutdown(
         self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        match this.flush_pending(cx) {
+            Ok(true) => {}
+            Ok(false) => return std::task::Poll::Pending,
+            Err(e) => return std::task::Poll::Ready(Err(e)),
+        }
         if !this.send_closed {
             this.send_closed = true;
             if let Some(send) = this.send.as_mut() {
-                let mut trailers = http::HeaderMap::new();
-                trailers.insert(
-                    http::HeaderName::from_static("grpc-status"),
-                    http::HeaderValue::from_static("0"),
-                );
-                let _ = send.send_trailers(trailers);
+                if this.is_server {
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert(
+                        http::HeaderName::from_static("grpc-status"),
+                        http::HeaderValue::from_static("0"),
+                    );
+                    let _ = send.send_trailers(trailers);
+                } else {
+                    let _ = send.send_data(bytes::Bytes::new(), true);
+                }
             }
         }
         std::task::Poll::Ready(Ok(()))
@@ -3474,6 +3668,7 @@ pub async fn serve_grpc_inbound(
     spec: Arc<crate::inbound::InboundSpec>,
     io_stream: BoxedStream,
     peer: std::net::SocketAddr,
+    local_addr: std::net::SocketAddr,
 ) -> Result<(), String> {
     let cfg = spec.stream.grpc.clone().unwrap_or_default();
     let (service, tun, tun_multi) = grpc_names(&cfg);
@@ -3542,7 +3737,7 @@ pub async fn serve_grpc_inbound(
         let spec2 = spec.clone();
         tokio::spawn(async move {
             let stream: BoxedStream = Box::new(hunk);
-            if let Err(e) = crate::inbound::dispatch_inbound(app2, spec2, stream, req_peer, peer, None, None).await {
+            if let Err(e) = crate::inbound::dispatch_inbound(app2, spec2, stream, req_peer, local_addr, None, None).await {
                 crate::log_debug!("grpc stream from {} ended: {}", req_peer, e);
             }
         });
@@ -3573,9 +3768,13 @@ async fn connect_grpc_client(
     };
     let scheme = if is_tls { "https" } else { "http" };
     let uri = format!("{}://{}/{}/{}", scheme, authority, service, method);
-    let (mut send_req, connection) = h2::client::handshake(stream)
-        .await
-        .map_err(|e| format!("h2 client handshake failed: {e}"))?;
+    let (mut send_req, connection) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        h2::client::handshake(stream),
+    )
+    .await
+    .map_err(|_| "h2 client handshake timeout".to_string())?
+    .map_err(|e| format!("h2 client handshake failed: {e}"))?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -3736,6 +3935,72 @@ pub fn bridge_websocket(ws: WebSocketStream<BoxedStream>) -> BoxedStream {
         read_pos: 0,
         closed: false,
     })
+}
+
+#[cfg(test)]
+mod client_root_store_tests {
+    use super::*;
+
+    const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBizCCATGgAwIBAgIUJbpULohx4l1ovztWQ2/A1cXG5hkwCgYIKoZIzj0EAwIw\nGzEZMBcGA1UEAwwQeHJzLXVuaXQtdGVzdC1jYTAeFw0yNzAxMDExMDIxMjdaFw0z\nNjEyMjkxMDIxMjdaMBsxGTAXBgNVBAMMEHhycy11bml0LXRlc3QtY2EwWTATBgcq\nhkjOPQIBBggqhkjOPQMBBwNCAAQ88osPGuZCtYxGb42WyE4OYCU8mtChSf0+PQvY\nwzg3SZYzyVVq5TzFTJAu2x+BjwJdcHXuYS0UEgjeJrvoXOyuo1MwUTAdBgNVHQ4E\nFgQUumxcBJbg20qXIOoI0purpwBinIkwHwYDVR0jBBgwFoAUumxcBJbg20qXIOoI\n0purpwBinIkwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEA3+ma\nl9DxjdnDkOWPenEArPRWy9LfM+rrFh9hD6BDkVUCID9cr2Z04YheE8/FyiLJjY+c\nhu84arfHmskDx8AjOagf\n-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn custom_root_file_is_added_without_system_roots() {
+        let path = std::env::temp_dir().join(format!(
+            "xrs_client_ca_{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&path, TEST_CA_PEM).unwrap();
+        let tls = TlsSettings {
+            disable_system_root: true,
+            certificates: vec![TlsCertificate {
+                cert_file: Some(path.to_string_lossy().to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let store = build_client_root_store(&tls).unwrap();
+        assert_eq!(store.len(), 1);
+        assert!(build_tls_client_config(&tls).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn custom_root_inline_string_appends_to_system_roots() {
+        let two_certs = format!("{TEST_CA_PEM}{TEST_CA_PEM}");
+        let tls = TlsSettings {
+            disable_system_root: false,
+            certificates: vec![TlsCertificate {
+                cert_str: Some(two_certs),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let store = build_client_root_store(&tls).unwrap();
+        assert_eq!(store.len(), webpki_roots::TLS_SERVER_ROOTS.len() + 2);
+    }
+
+    #[test]
+    fn invalid_custom_root_is_rejected() {
+        let tls = TlsSettings {
+            disable_system_root: true,
+            certificates: vec![TlsCertificate {
+                cert_str: Some("not a pem certificate".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(build_client_root_store(&tls).is_err());
+        assert!(build_tls_client_config(&tls).is_err());
+    }
+
+    #[test]
+    fn disable_system_root_without_custom_roots_yields_empty_store() {
+        let tls = TlsSettings {
+            disable_system_root: true,
+            ..Default::default()
+        };
+        assert!(build_client_root_store(&tls).unwrap().is_empty());
+    }
 }
 
 #[cfg(test)]

@@ -101,6 +101,9 @@ pub fn parse_mask_address(c: &str) -> Result<(bool, u8, u8), String> {
             if m4 % 8 != 0 || m4 > 32 {
                 return Err("Log Mask: ipv4 mask must be divisible by 8 and between 0-32".to_string());
             }
+            if m6 > 128 {
+                return Err("Log Mask: ipv6 mask must be between 0-128".to_string());
+            }
             Ok((true, m4, m6))
         }
     }

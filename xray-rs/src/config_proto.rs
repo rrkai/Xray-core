@@ -261,6 +261,7 @@ pub fn stream_to_proto(spec: &Ts) -> StreamConfigMsg {
         protocol_name: network,
         address: None,
         port: 0,
+        socket_settings: spec.sockopt.as_ref().map(sockopt_to_proto),
     }
 }
 
@@ -379,7 +380,7 @@ fn proxy_settings_for_inbound(spec: &InboundSpec) -> Result<pb::xray::common::se
             Ok(make("xray.proxy.vmess.inbound.Config", msg.encode_to_vec()))
         }
         InboundProtocol::Socks(s) => {
-            let auth_type = if s.accounts.is_empty() { 0 } else { 1 };
+            let auth_type = if s.auth == "password" || (s.auth.is_empty() && !s.accounts.is_empty()) { 1 } else { 0 };
             let msg = SocksServerConfigMsg {
                 auth_type,
                 accounts: s.accounts.clone(),
@@ -664,8 +665,19 @@ fn proxy_settings_for_outbound(
                     block_delay,
                 });
             }
+            let destination_override = f.redirect.as_deref().and_then(|r| {
+                let d = crate::outbound::parse_redirect(r, &Destination::new(Address::Ip(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)), 0)).ok()?;
+                Some(crate::api::payload::DestinationOverrideMsg {
+                    server: Some(ServerEndpointMsg {
+                        address: Some(ip_or_domain_from_str(&d.address.to_string())),
+                        port: d.port as u32,
+                        user: None,
+                    }),
+                })
+            });
             let msg = FreedomConfigMsg {
                 domain_strategy: code,
+                destination_override,
                 user_level: 0,
                 final_rules,
             };
@@ -842,6 +854,48 @@ fn stream_is_default_tcp(spec: &Ts) -> bool {
         && spec.kcp.is_none()
 }
 
+fn domain_strategy_code(s: &str) -> i32 {
+    match s.to_ascii_lowercase().as_str() {
+        "asis" => 0,
+        "useip" => 1,
+        "useipv4" => 2,
+        "useipv6" => 3,
+        "useipv4v6" => 4,
+        "useipv6v4" => 5,
+        "forceip" => 6,
+        "forceipv4" => 7,
+        "forceipv6" => 8,
+        "forceipv4v6" => 9,
+        "forceipv6v4" => 10,
+        _ => 0,
+    }
+}
+
+fn sockopt_to_proto(so: &crate::transport::SockoptSettings) -> crate::api::payload::SocketConfigMsg {
+    crate::api::payload::SocketConfigMsg {
+        mark: so.mark.unwrap_or(0),
+        tfo: so.tcp_fast_open,
+        tproxy: match so.tproxy.as_str() {
+            "tproxy" => 1,
+            "redirect" => 2,
+            _ => 0,
+        },
+        accept_proxy_protocol: so.accept_proxy_protocol,
+        domain_strategy: so.domain_strategy.as_deref().map(domain_strategy_code).unwrap_or(0),
+        dialer_proxy: so.dialer_proxy.clone().unwrap_or_default(),
+        tcp_keepalive_interval: so.tcp_keepalive_interval.unwrap_or(0),
+        tcp_keepalive_idle: so.tcp_keepalive_idle.unwrap_or(0),
+        tcp_congestion: so.tcp_congestion.clone().unwrap_or_default(),
+        interface: so.interface.clone().unwrap_or_default(),
+        v6only: so.v6only,
+        tcp_window_clamp: so.tcp_window_clamp.unwrap_or(0),
+        tcp_user_timeout: so.tcp_user_timeout.unwrap_or(0),
+        tcp_max_seg: so.tcp_max_seg.unwrap_or(0),
+        tcp_mptcp: so.tcp_mptcp,
+        trusted_x_forwarded_for: so.trusted_x_forwarded_for.clone(),
+    }
+}
+
 pub fn outbound_spec_to_handler(
     spec: &OutboundSpec,
 ) -> Result<pb::xray::core::OutboundHandlerConfig, String> {
@@ -854,12 +908,22 @@ pub fn outbound_spec_to_handler_with_options(
 ) -> Result<pb::xray::core::OutboundHandlerConfig, String> {
     let sender = SenderConfigMsg {
         via: spec.send_through.as_ref().map(|s| ip_or_domain_from_str(s)),
-        stream_settings: if stream_explicit || !stream_is_default_tcp(&spec.stream) {
+        stream_settings: if stream_explicit || !stream_is_default_tcp(&spec.stream) || spec.stream.sockopt.is_some() {
             Some(stream_to_proto(&spec.stream))
         } else {
             None
         },
-        target_strategy: 0,
+        proxy_settings: spec.dialer_proxy.as_ref().map(|tag| crate::api::payload::ProxyConfigMsg {
+            tag: tag.clone(),
+            transport_layer_proxy: false,
+        }),
+        multiplex_settings: spec.mux.as_ref().map(|m| crate::api::payload::MultiplexingConfigMsg {
+            enabled: m.enabled,
+            concurrency: m.concurrency,
+            xudp_concurrency: m.xudp_concurrency,
+            xudp_proxy_udp443: m.xudp_proxy_udp443.clone(),
+        }),
+        target_strategy: spec.target_strategy.as_deref().map(domain_strategy_code).unwrap_or(0),
     };
     let sender_msg = tm("xray.app.proxyman.SenderConfig", sender.encode_to_vec());
     let proxy_msg = proxy_settings_for_outbound(spec)?;

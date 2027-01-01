@@ -352,6 +352,128 @@ impl OutboundSpec {
     }
 }
 
+pub struct PrefixedStream {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: BoxedStream,
+}
+
+impl PrefixedStream {
+    pub fn new(prefix: Vec<u8>, inner: BoxedStream) -> Self {
+        Self { prefix, pos: 0, inner }
+    }
+}
+
+impl AsyncRead for PrefixedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let n = std::cmp::min(buf.remaining(), self.prefix.len() - self.pos);
+            let start = self.pos;
+            buf.put_slice(&self.prefix[start..start + n]);
+            self.pos += n;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+pub struct LimitUploadStream {
+    remaining: Option<u64>,
+    inner: BoxedStream,
+}
+
+impl LimitUploadStream {
+    pub fn new(inner: BoxedStream, remaining: Option<u64>) -> Self {
+        Self { remaining, inner }
+    }
+}
+
+impl AsyncRead for LimitUploadStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let max = match self.remaining {
+            Some(rem) => {
+                if rem == 0 {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                buf.remaining().min(rem.min(65536) as usize)
+            }
+            None => buf.remaining(),
+        };
+        if max == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let slice = buf.initialize_unfilled_to(max);
+        let mut sub = ReadBuf::new(slice);
+        match std::pin::Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
+            std::task::Poll::Ready(Ok(())) => {
+                let n = sub.filled().len();
+                buf.advance(n);
+                if let Some(rem) = self.remaining.as_mut() {
+                    *rem = rem.saturating_sub(n as u64);
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl AsyncWrite for LimitUploadStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 pub fn parse_target_address(v: &str) -> Address {
     Address::parse(v)
 }

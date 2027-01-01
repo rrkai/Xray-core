@@ -357,10 +357,9 @@ impl crate::app::PacketReader for DokodemoPacketReader {
         &'a mut self,
     ) -> Pin<Box<dyn Future<Output = std::io::Result<Option<Vec<u8>>>> + Send + 'a>> {
         Box::pin(async move {
-            match tokio::time::timeout(std::time::Duration::from_secs(60), self.rx.recv()).await {
-                Ok(Some(d)) => Ok(Some(d)),
-                Ok(None) => Ok(None),
-                Err(_) => Ok(None),
+            match self.rx.recv().await {
+                Some(d) => Ok(Some(d)),
+                None => Ok(None),
             }
         })
     }

@@ -706,7 +706,7 @@ impl Inner {
             return (packets, true);
         }
         let current = self.elapsed();
-        if st.link == LinkState::Active
+        if (st.link == LinkState::Active || st.link == LinkState::PeerClosed)
             && current.wrapping_sub(st.last_incoming) >= 30000
         {
             st.close_local(current);
@@ -1201,9 +1201,7 @@ impl Drop for KcpConnection {
         {
             let cur = self.inner.elapsed();
             let mut st = self.inner.state.lock().unwrap();
-            if st.link == LinkState::Active {
-                st.close_local(cur);
-            }
+            st.close_local(cur);
         }
         self.inner.dropped.store(true, Ordering::Relaxed);
         self.inner.dropped_notify.notify_waiters();
@@ -1399,6 +1397,9 @@ pub async fn serve_inbound(
         if segments[0].cmd() == 2 {
             continue;
         }
+        if sessions.lock().unwrap().len() >= 4096 {
+            continue;
+        }
         let conn = KcpConnection::new_listener(
             cfg.clone(),
             socket.clone(),
@@ -1416,8 +1417,16 @@ pub async fn serve_inbound(
         tokio::spawn(async move {
             let stream: BoxedStream = Box::new(KcpStreamHandle(conn.clone()));
             let res: Result<(), String> = async {
-                let (stream, tls_info) =
-                    crate::transport::accept_inbound(&prepared2, stream, peer, local_addr).await?;
+                let mut kcp_hs = app2.policy.user_policy(0).handshake;
+                if kcp_hs.is_zero() {
+                    kcp_hs = std::time::Duration::from_secs(60);
+                }
+                let (stream, tls_info) = tokio::time::timeout(
+                    kcp_hs,
+                    crate::transport::accept_inbound(&prepared2, stream, peer, local_addr),
+                )
+                .await
+                .map_err(|_| "kcp transport handshake timeout".to_string())??;
                 let effective_peer = tls_info
                     .as_ref()
                     .and_then(|i| i.peer_override)

@@ -224,6 +224,16 @@ impl MuxWorker {
         self.max_concurrency > 0 && st.active.len() >= self.max_concurrency
     }
 
+    fn should_retire(&self) -> bool {
+        if self.is_closed() {
+            return true;
+        }
+        let st = self.state.lock().unwrap();
+        let full = st.total >= MAX_CONNECTIONS_PER_WORKER
+            || (self.max_concurrency > 0 && st.active.len() >= self.max_concurrency);
+        full && st.active.is_empty()
+    }
+
     fn allocate(
         &self,
         network: u8,
@@ -298,7 +308,7 @@ impl MuxManager {
     ) -> Result<Arc<MuxWorker>, String> {
         {
             let mut ws = self.workers.lock().unwrap();
-            ws.retain(|w| !w.is_closed());
+            ws.retain(|w| !w.should_retire());
             if let Some(w) = ws.iter().find(|w| !w.is_full()) {
                 return Ok(w.clone());
             }
@@ -306,7 +316,7 @@ impl MuxManager {
         let conn = crate::outbound::create_mux_connection(app, outbound).await?;
         let worker = MuxWorker::spawn(conn, self.max_concurrency);
         let mut ws = self.workers.lock().unwrap();
-        ws.retain(|w| !w.is_closed());
+        ws.retain(|w| !w.should_retire());
         ws.push(worker.clone());
         Ok(worker)
     }
@@ -345,6 +355,9 @@ fn manager_for(
     let key = format!("{}|{}|{:?}", outbound.tag, separate, outbound);
     let map = MUX_MANAGERS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap();
+    if guard.len() > 128 {
+        guard.retain(|_, m| Arc::strong_count(m) > 1);
+    }
     guard
         .entry(key)
         .or_insert_with(|| Arc::new(MuxManager::new(max_concurrency)))
@@ -538,10 +551,10 @@ impl MuxUdpWriter {
         if data.is_empty() {
             return Ok(());
         }
-        if data.len() > u16::MAX as usize {
+        if data.len() > 8192 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "mux udp payload too large",
+                "mux udp payload exceeds 8192 bytes",
             ));
         }
         if self.ctrl.closed.load(Ordering::Relaxed) || self.ctrl.worker.is_closed() {

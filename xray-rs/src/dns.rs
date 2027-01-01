@@ -1057,17 +1057,15 @@ async fn query_server_once(
             let mut ips = Vec::new();
             let mut ttl = u32::MAX;
             let mut errs = Vec::new();
-            if want_v4 {
-                match query_kind(kind, domain, 1, client_ip, timeout).await {
-                    Ok((v, t)) => {
-                        ips.extend(v);
-                        ttl = ttl.min(t);
-                    }
-                    Err(e) => errs.push(e),
-                }
-            }
-            if want_v6 {
-                match query_kind(kind, domain, 28, client_ip, timeout).await {
+            let fut4 = async {
+                if want_v4 { Some(query_kind(kind, domain, 1, client_ip, timeout).await) } else { None }
+            };
+            let fut6 = async {
+                if want_v6 { Some(query_kind(kind, domain, 28, client_ip, timeout).await) } else { None }
+            };
+            let (r4, r6) = tokio::join!(fut4, fut6);
+            for r in [r4, r6].into_iter().flatten() {
+                match r {
                     Ok((v, t)) => {
                         ips.extend(v);
                         ttl = ttl.min(t);
@@ -1393,10 +1391,15 @@ async fn query_kind(
                 .await
                 .map_err(|_| DnsQueryError::Other)?;
             let q = build_query(domain, qtype, rand_u16(), client_ip);
-            let resp = udp_exchange(sa, &q, timeout)
+            let mut resp = udp_exchange(sa, &q, timeout)
                 .await
                 .map_err(|_| DnsQueryError::Other)?;
-            parse_response(&resp, qtype)
+            if resp.len() >= 4 && (resp[2] & 0x02) != 0 {
+                resp = tcp_exchange(sa, &q, timeout)
+                    .await
+                    .map_err(|_| DnsQueryError::Other)?;
+            }
+            parse_response(&resp, &q, qtype)
         }
         DnsServerKind::Tcp { host, port } => {
             let sa = resolve_server_addr(host, *port)
@@ -1406,7 +1409,7 @@ async fn query_kind(
             let resp = tcp_exchange(sa, &q, timeout)
                 .await
                 .map_err(|_| DnsQueryError::Other)?;
-            parse_response(&resp, qtype)
+            parse_response(&resp, &q, qtype)
         }
         DnsServerKind::Tls { host, port } => {
             let sa = resolve_server_addr(host, *port)
@@ -1416,14 +1419,14 @@ async fn query_kind(
             let resp = dot_exchange(sa, host, *port, &q, timeout)
                 .await
                 .map_err(|_| DnsQueryError::Other)?;
-            parse_response(&resp, qtype)
+            parse_response(&resp, &q, qtype)
         }
         DnsServerKind::Https { url } => {
             let q = build_query(domain, qtype, rand_u16(), client_ip);
             let resp = doh_exchange(url, &q, timeout)
                 .await
                 .map_err(|_| DnsQueryError::Other)?;
-            parse_response(&resp, qtype)
+            parse_response(&resp, &q, qtype)
         }
         _ => Err(DnsQueryError::Other),
     }
@@ -1566,8 +1569,14 @@ pub fn parse_query(data: &[u8]) -> Result<ParsedQuery, String> {
     })
 }
 
-fn parse_response(data: &[u8], qtype: u16) -> Result<(Vec<IpAddr>, u32), DnsQueryError> {
+fn parse_response(data: &[u8], query: &[u8], qtype: u16) -> Result<(Vec<IpAddr>, u32), DnsQueryError> {
     if data.len() < 12 {
+        return Err(DnsQueryError::Other);
+    }
+    if data[2] & 0x80 == 0 {
+        return Err(DnsQueryError::Other);
+    }
+    if query.len() >= 2 && data[0..2] != query[0..2] {
         return Err(DnsQueryError::Other);
     }
     let rcode = data[3] & 0x0f;
@@ -1953,8 +1962,8 @@ mod tests {
 
         let q = parse_query(&build_query("example.com", 1, 0x1234, None)).unwrap();
         let nx = build_response(&q, &[], 3, 60);
-        assert_eq!(parse_response(&nx, 1), Err(RCode(3)));
+        assert_eq!(parse_response(&nx, &[], 1), Err(RCode(3)));
         let empty = build_response(&q, &[], 0, 60);
-        assert_eq!(parse_response(&empty, 1), Err(EmptyResponse));
+        assert_eq!(parse_response(&empty, &[], 1), Err(EmptyResponse));
     }
 }

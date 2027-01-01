@@ -695,7 +695,7 @@ async fn read_client_hello(stream: &mut BoxedStream) -> HelloRead {
         let mut body = vec![0u8; len];
         if let Err(e) = stream.read_exact(&mut body).await {
             return HelloRead {
-                prefixed,
+                prefixed: Vec::new(),
                 hello: None,
                 error: Some(format!("failed to read client hello body: {e}")),
             };
@@ -769,6 +769,13 @@ fn authenticate(
     hello: &ParsedClientHello,
     peer_pub: &[u8; 32],
 ) -> Option<[u8; 32]> {
+    if hello.session_id.len() != 32 || hello.random.len() < 32 {
+        return None;
+    }
+    let sid_off = hello.session_id_offset;
+    if sid_off.checked_add(32).map_or(true, |end| end > hello.raw.len()) {
+        return None;
+    }
     let shared = crate::x25519::shared_secret(&cfg.private_key, peer_pub);
     if shared.iter().all(|&b| b == 0) {
         return None;
@@ -776,14 +783,7 @@ fn authenticate(
     let mut auth_key = [0u8; 32];
     let hk = Hkdf::<Sha256>::new(Some(&hello.random[..20]), &shared);
     hk.expand(b"REALITY", &mut auth_key).ok()?;
-    if hello.session_id.len() != 32 {
-        return None;
-    }
     let mut aad = hello.raw.clone();
-    let sid_off = hello.session_id_offset;
-    if sid_off + 32 > aad.len() {
-        return None;
-    }
     for b in &mut aad[sid_off..sid_off + 32] {
         *b = 0;
     }
@@ -876,9 +876,13 @@ async fn dial_dest(cfg: &RealityServerConfig) -> Result<BoxedStream, String> {
     if cfg.settings.kind == "unix" {
         #[cfg(unix)]
         {
-            let s = tokio::net::UnixStream::connect(dest)
-                .await
-                .map_err(|e| format!("REALITY: failed to dial dest {dest}: {e}"))?;
+            let s = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::net::UnixStream::connect(dest),
+            )
+            .await
+            .map_err(|_| format!("REALITY: dial dest {dest} timeout"))?
+            .map_err(|e| format!("REALITY: failed to dial dest {dest}: {e}"))?;
             Ok(Box::new(s))
         }
         #[cfg(not(unix))]
@@ -886,9 +890,13 @@ async fn dial_dest(cfg: &RealityServerConfig) -> Result<BoxedStream, String> {
             Err(format!("unix target {dest} is not supported on this platform"))
         }
     } else {
-        let s = tokio::net::TcpStream::connect(dest)
-            .await
-            .map_err(|e| format!("REALITY: failed to dial dest {dest}: {e}"))?;
+        let s = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::net::TcpStream::connect(dest),
+        )
+        .await
+        .map_err(|_| format!("REALITY: dial dest {dest} timeout"))?
+        .map_err(|e| format!("REALITY: failed to dial dest {dest}: {e}"))?;
         let _ = s.set_nodelay(true);
         crate::proxy::tune_tcp_socket(&s);
         Ok(Box::new(s))
@@ -1010,7 +1018,15 @@ pub async fn accept_reality(
     peer: std::net::SocketAddr,
     local: std::net::SocketAddr,
 ) -> Result<(BoxedStream, crate::transport::TlsInfo), String> {
-    let outcome = read_client_hello(&mut stream).await;
+    let outcome = match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        read_client_hello(&mut stream),
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(_) => return Err(format!("REALITY: client hello read timeout from {peer}")),
+    };
     let mut fail_reason = outcome
         .error
         .clone()
@@ -1035,14 +1051,10 @@ pub async fn accept_reality(
         } else {
             build_reality_cert(&key, &temp.pubkey)
         };
-        let use_hybrid = !hello
+        let use_hybrid = hello
             .key_shares
             .iter()
-            .any(|(g, d)| *g == GROUP_X25519 && d.len() == 32)
-            && hello
-                .key_shares
-                .iter()
-                .any(|(g, d)| *g == GROUP_X25519_MLKEM768 && d.len() == MLKEM768_EK_LEN + 32);
+            .any(|(g, d)| *g == GROUP_X25519_MLKEM768 && d.len() == MLKEM768_EK_LEN + 32);
         let provider = reality_server_provider(use_hybrid);
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(temp.pkcs8.clone()));
         let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
@@ -1077,7 +1089,12 @@ pub async fn accept_reality(
             inner: stream,
         };
         let io = RecordBoundedReader::new(Box::new(prefixed));
-        let tls_stream = handshake_server_stream(io, Arc::new(server_cfg)).await?;
+        let tls_stream = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            handshake_server_stream(io, Arc::new(server_cfg)),
+        )
+        .await
+        .map_err(|_| "REALITY: server TLS handshake timeout".to_string())??;
         let info = crate::transport::TlsInfo {
             server_name: Some(sni),
             alpn: tls_stream
@@ -1625,6 +1642,22 @@ pub async fn connect_reality(
     });
     let browser_profile =
         crate::transport::browser_profile_for_fingerprint(&settings.fingerprint);
+    if let Some(p) = browser_profile {
+        if p.is_legacy_tls12() {
+            return Err(format!(
+                "fingerprint {} only supports TLS 1.2 and cannot be used with REALITY",
+                settings.fingerprint
+            ));
+        }
+    } else if !matches!(
+        settings.fingerprint.as_str(),
+        "" | "random" | "randomized" | "hellogolang" | "unsafe"
+    ) {
+        return Err(format!(
+            "unsupported REALITY fingerprint '{}'",
+            settings.fingerprint
+        ));
+    }
     let provider = reality_client_provider(&settings.fingerprint);
     let verifier = Arc::new(RealityClientVerifier {
         provider: provider.clone(),
@@ -2376,9 +2409,8 @@ impl AsyncWrite for RealityClientStream {
                 Err(e) => Err(e),
             });
         }
-        if !this.suppress_close_notify {
-            this.conn.send_close_notify();
-        }
+        this.conn.writer().flush()?;
+        this.conn.send_close_notify();
         while this.conn.wants_write() {
             match this.write_io(cx) {
                 Poll::Ready(Ok(0)) => {

@@ -100,13 +100,14 @@ fn encode_control(state: u32) -> Vec<u8> {
     out
 }
 
-fn alloc_session_id(next: &AtomicU16, sessions: &HashMap<u16, PortalSession>) -> u16 {
-    loop {
+fn alloc_session_id(next: &AtomicU16, sessions: &HashMap<u16, PortalSession>) -> Option<u16> {
+    for _ in 0..u16::MAX {
         let id = next.fetch_add(1, Ordering::Relaxed);
         if id != 0 && !sessions.contains_key(&id) {
-            return id;
+            return Some(id);
         }
     }
+    None
 }
 
 fn decrement_active(active: &AtomicUsize) {
@@ -267,7 +268,9 @@ impl PortalMuxWorker {
         let (down, _down_rx) = mpsc::unbounded_channel::<PortalDown>();
         let sid = {
             let mut map = self.sessions.lock().unwrap();
-            let sid = alloc_session_id(&self.next, &map);
+            let Some(sid) = alloc_session_id(&self.next, &map) else {
+                return;
+            };
             map.insert(sid, PortalSession { down });
             sid
         };
@@ -306,7 +309,9 @@ impl PortalMuxWorker {
         let (down, down_rx) = mpsc::unbounded_channel::<PortalDown>();
         let sid = {
             let mut map = self.sessions.lock().unwrap();
-            let sid = alloc_session_id(&self.next, &map);
+            let Some(sid) = alloc_session_id(&self.next, &map) else {
+                return Err("reverse portal session id space exhausted".to_string());
+            };
             map.insert(sid, PortalSession { down });
             sid
         };
@@ -343,7 +348,9 @@ impl PortalMuxWorker {
         let (down, down_rx) = mpsc::unbounded_channel::<PortalDown>();
         let sid = {
             let mut map = self.sessions.lock().unwrap();
-            let sid = alloc_session_id(&self.next, &map);
+            let Some(sid) = alloc_session_id(&self.next, &map) else {
+                return Err("reverse portal session id space exhausted".to_string());
+            };
             map.insert(sid, PortalSession { down });
             sid
         };
@@ -659,19 +666,39 @@ fn spawn_bridge_worker_task(
     cancel: Arc<crate::proxy::ConnectionCancel>,
 ) {
     tokio::spawn(async move {
-        let env = crate::outbound::DialEnv::from_outbound(&outbound, None, 0);
-        let base = match crate::outbound::connect_server(&cfg.server, &outbound.stream, &env).await {
-            Ok(base) => base,
-            Err(e) => {
+        let env = crate::outbound::DialEnv::from_outbound(&outbound, Some(&app), 0);
+        let base = match tokio::time::timeout(
+            Duration::from_secs(20),
+            crate::outbound::connect_server(&cfg.server, &outbound.stream, &env),
+        )
+        .await
+        {
+            Ok(Ok(base)) => base,
+            Ok(Err(e)) => {
                 crate::log_debug!("reverse bridge {} connect failed: {}", tag, e);
                 worker.closed.store(true, Ordering::SeqCst);
                 return;
             }
+            Err(_) => {
+                crate::log_debug!("reverse bridge {} connect timed out", tag);
+                worker.closed.store(true, Ordering::SeqCst);
+                return;
+            }
         };
-        let stream = match crate::proto::vless::dial_reverse(base, &cfg).await {
-            Ok(stream) => stream,
-            Err(e) => {
+        let stream = match tokio::time::timeout(
+            Duration::from_secs(20),
+            crate::proto::vless::dial_reverse(base, &cfg),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
                 crate::log_debug!("reverse bridge {} handshake failed: {}", tag, e);
+                worker.closed.store(true, Ordering::SeqCst);
+                return;
+            }
+            Err(_) => {
+                crate::log_debug!("reverse bridge {} handshake timed out", tag);
                 worker.closed.store(true, Ordering::SeqCst);
                 return;
             }

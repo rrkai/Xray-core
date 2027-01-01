@@ -226,11 +226,6 @@ impl SsDec {
                     let payload_len = u16::from_be_bytes([pt[0], pt[1]]) as usize;
                     increment_nonce(&mut self.nonce[..nlen]);
                     self.raw.drain(..18);
-                    if payload_len == 0 {
-                        self.state = DecState::Eof;
-                        self.eof = true;
-                        return Ok(());
-                    }
                     self.state = DecState::NeedPayload(payload_len + 16);
                 }
                 DecState::NeedPayload(n) => {
@@ -382,8 +377,17 @@ impl AsyncRead for SsStream {
                 Poll::Ready(Ok(())) => {
                     let n = rb.filled().len();
                     if n == 0 {
-                        this.dec.eof = true;
-                        return Poll::Ready(Ok(()));
+                        if this.dec.wait_salt.is_none()
+                            && matches!(this.dec.state, DecState::NeedLen)
+                            && this.dec.raw.is_empty()
+                        {
+                            this.dec.eof = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "shadowsocks stream closed mid-chunk",
+                        )));
                     }
                     this.dec.raw.extend_from_slice(&tmp[..n]);
                 }

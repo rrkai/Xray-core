@@ -189,6 +189,8 @@ async fn bind_udp_socket(
 #[derive(Clone, Debug)]
 pub struct SocksInbound {
     pub accounts: HashMap<String, String>,
+    pub auth: String,
+    pub mixed: bool,
     pub udp_enabled: bool,
     pub user_level: u32,
 }
@@ -248,29 +250,44 @@ async fn process_accepted_connection(
     crate::app::ACTIVE_CONN_ID
         .scope(conn_id, async move {
     let handshake_timeout = app.policy.user_policy(0).handshake;
-    let (stream, tls_info) = match tokio::time::timeout(
-        handshake_timeout,
-        crate::transport::accept_inbound(&prepared, base, peer, local_addr),
-    )
-    .await
-    {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => {
-            crate::log_debug!(
-                "inbound {} transport handshake from {} failed: {}",
-                spec.tag,
-                peer,
-                e
-            );
-            return;
+    let (stream, tls_info) = if prepared.contains_reality() {
+        match crate::transport::accept_inbound(&prepared, base, peer, local_addr).await {
+            Ok(v) => v,
+            Err(e) => {
+                crate::log_debug!(
+                    "inbound {} transport handshake from {} failed: {}",
+                    spec.tag,
+                    peer,
+                    e
+                );
+                return;
+            }
         }
-        Err(_) => {
-            crate::log_debug!(
-                "inbound {} transport handshake from {} timed out",
-                spec.tag,
-                peer
-            );
-            return;
+    } else {
+        match tokio::time::timeout(
+            handshake_timeout,
+            crate::transport::accept_inbound(&prepared, base, peer, local_addr),
+        )
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                crate::log_debug!(
+                    "inbound {} transport handshake from {} failed: {}",
+                    spec.tag,
+                    peer,
+                    e
+                );
+                return;
+            }
+            Err(_) => {
+                crate::log_debug!(
+                    "inbound {} transport handshake from {} timed out",
+                    spec.tag,
+                    peer
+                );
+                return;
+            }
         }
     };
     let effective_peer = tls_info
@@ -285,7 +302,7 @@ async fn process_accepted_connection(
                 spec.clone(),
                 hub,
                 stream,
-                peer,
+                effective_peer,
                 local_addr,
                 alpn,
             )
@@ -298,7 +315,14 @@ async fn process_accepted_connection(
     }
     if spec.stream.network == "grpc" {
         if let Err(e) =
-            crate::transport::serve_grpc_inbound(app.clone(), spec.clone(), stream, peer).await
+            crate::transport::serve_grpc_inbound(
+                app.clone(),
+                spec.clone(),
+                stream,
+                effective_peer,
+                local_addr,
+            )
+            .await
         {
             crate::log_debug!("inbound {} grpc from {} ended: {}", spec.tag, peer, e);
         }
@@ -1243,7 +1267,7 @@ pub fn parse_inbound_json(cfg: &InboundConfig) -> Result<InboundSpec, String> {
             let auth = settings
                 .get("auth")
                 .and_then(|v| v.as_str())
-                .unwrap_or("noauth")
+                .unwrap_or("")
                 .to_ascii_lowercase();
             if auth == "password" && accounts.is_empty() {
                 return Err(format!(
@@ -1253,6 +1277,8 @@ pub fn parse_inbound_json(cfg: &InboundConfig) -> Result<InboundSpec, String> {
             }
             InboundProtocol::Socks(SocksInbound {
                 accounts,
+                auth,
+                mixed: protocol_name == "mixed",
                 udp_enabled: settings.get("udp").and_then(|v| v.as_bool()).unwrap_or(false),
                 user_level: settings
                     .get("userLevel")

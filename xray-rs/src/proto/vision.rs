@@ -432,6 +432,9 @@ impl AsyncRead for VisionStream {
                         out.put_slice(&this.inbuf[this.inpos..this.inpos + take]);
                         this.consume_inbuf(take);
                         this.filter_plaintext(&out.filled()[start..start + take]);
+                        if this.inbuf.is_empty() && this.inbuf.capacity() > 0 {
+                            this.inbuf.shrink_to_fit();
+                        }
                         return Poll::Ready(Ok(()));
                     }
                     if wrote {
@@ -710,6 +713,9 @@ impl AsyncWrite for VisionStream {
             }
         }
         if !this.write_padding {
+            if this.wpending.capacity() > 0 {
+                this.wpending.shrink_to_fit();
+            }
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         }
         this.filter_plaintext(buf);
@@ -876,6 +882,45 @@ mod tests {
         let mut tail = [0u8; 8];
         vision.read_exact(&mut tail).await.unwrap();
         assert_eq!(&tail, b"raw-tail");
+    }
+
+    #[tokio::test]
+    async fn direct_mode_releases_pending_and_inbuf_capacity() {
+        use tokio::io::AsyncWriteExt;
+
+        let uuid = [9u8; 16];
+        let w_inner = Box::new(TestByteStream {
+            data: Vec::new(),
+            pos: 0,
+        });
+        let mut w_vision = VisionStream::new_server(w_inner, uuid, &[]);
+        let payload = vec![0x42u8; 40000];
+        for _ in 0..10 {
+            w_vision.write_all(&payload).await.unwrap();
+        }
+        assert!(!w_vision.write_padding);
+        assert_eq!(w_vision.wpending.len(), 0);
+        assert_eq!(w_vision.wpending.capacity(), 0);
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&uuid);
+        data.push(1);
+        data.extend_from_slice(&5u16.to_be_bytes());
+        data.extend_from_slice(&0u16.to_be_bytes());
+        data.extend_from_slice(b"hello");
+        let tail = b"raw-tail-after-direct-with-enough-bytes";
+        data.extend_from_slice(tail);
+
+        let r_inner = Box::new(TestByteStream { data, pos: 0 });
+        let mut r_vision = VisionStream::new_server(r_inner, uuid, &[]);
+        let mut head = [0u8; 5];
+        r_vision.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"hello");
+        let mut tail_got = vec![0u8; tail.len()];
+        r_vision.read_exact(&mut tail_got).await.unwrap();
+        assert_eq!(&tail_got[..], &tail[..]);
+        assert_eq!(r_vision.inbuf.len(), 0);
+        assert_eq!(r_vision.inbuf.capacity(), 0);
     }
 
     #[test]
